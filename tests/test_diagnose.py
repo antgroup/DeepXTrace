@@ -1,3 +1,4 @@
+
 #
 # Licensed to the Apache Software Foundation (ASF) under one
 # or more contributor license agreements.  See the NOTICE file
@@ -18,11 +19,20 @@
 
 
 import unittest
-from unittest.mock import MagicMock, patch
+from contextlib import nullcontext
+from unittest.mock import MagicMock, call, patch
 
 import numpy as np
+import torch
 
 from deepxtrace import diagnose as ds
+
+
+def _make_diagnose(**attributes):
+    diagnose = ds.Diagnose.__new__(ds.Diagnose)
+    for name, value in attributes.items():
+        setattr(diagnose, name, value)
+    return diagnose
 
 
 class TestDiagnose(unittest.TestCase):
@@ -186,6 +196,114 @@ class TestDiagnose(unittest.TestCase):
             ranks=[8, 10, 12], backend="gloo",
             use_local_synchronization=True)
 
+    def test_subgroup_gathers_use_global_root_and_mode_group(self):
+        for enable_async in (False, True):
+            with self.subTest(enable_async=enable_async):
+                diagnose = _make_diagnose(
+                    rank=0,
+                    group_size=2,
+                    root_global_rank=8,
+                    enable_async=enable_async,
+                    group=object(),
+                    cpu_group=object(),
+                    _snapshot_normal_cumulative_stats_internal=MagicMock(
+                        return_value=torch.tensor([1, 2], dtype=torch.int64)),
+                    _diagnose_gathered_stats_internal=MagicMock(
+                        return_value=[]))
+                expected_group = (
+                    diagnose.cpu_group if enable_async else diagnose.group)
+
+                def gather_local(tensor, gather_list, group, dst):
+                    self.assertEqual(dst, 8)
+                    self.assertIs(group, expected_group)
+                    for target in gather_list:
+                        target.copy_(tensor)
+
+                with patch.object(ds.dist, "gather", side_effect=gather_local), \
+                        patch.object(
+                            ds.torch.cuda, "is_current_stream_capturing",
+                            return_value=False):
+                    totals = diagnose._gather_normal_cumulative_totals_internal()
+                    diagnose._gather_diagnose_stats_internal([
+                        torch.tensor([1, 2], dtype=torch.int64),
+                        torch.tensor([3, 4], dtype=torch.int64),
+                    ])
+                np.testing.assert_array_equal(
+                    totals, np.array([[1, 2], [1, 2]], dtype=np.int64))
+
+    def test_async_period_primes_after_warmup_before_collecting(self):
+        diagnose = _make_diagnose(
+            enable_ll_diagnose=True,
+            enable_normal_diagnose=True,
+            warm_time=0,
+            interval=20,
+            stop_diagnose=MagicMock(),
+            ll_dispatch_wait_recv_cost_stats=object(),
+            ll_combine_wait_recv_cost_stats=object(),
+            _gather_diagnose_stats_internal=MagicMock(return_value=[]),
+            _reset_ll_stats=MagicMock(),
+            _prime_normal_window_internal=MagicMock(),
+            _collect_normal_window_internal=MagicMock(return_value=[]))
+        diagnose.stop_diagnose.wait.side_effect = [False, False, True]
+        diagnose.stop_diagnose.is_set.return_value = False
+
+        diagnose._diagnose_internal()
+
+        diagnose._prime_normal_window_internal.assert_called_once_with()
+        diagnose._collect_normal_window_internal.assert_called_once_with()
+        self.assertEqual(
+            diagnose._gather_diagnose_stats_internal.call_count, 2)
+
+    def test_cumulative_windows_conserve_increments_and_exclude_warmup(self):
+        warmup = np.array([[10, 20], [30, 40]], dtype=np.int64)
+        first = np.array([[16, 29], [35, 51]], dtype=np.int64)
+        second = np.array([[20, 35], [41, 60]], dtype=np.int64)
+        diagnose = _make_diagnose(
+            rank=0,
+            _normal_previous_totals=np.zeros_like(warmup),
+            _normal_window_index=0,
+            _gather_normal_cumulative_totals_internal=MagicMock(
+                side_effect=[warmup, first, second]),
+            _diagnose_normal_delta_internal=MagicMock(
+                side_effect=lambda delta: [delta.copy()]))
+
+        diagnose._prime_normal_window_internal()
+        first_result = diagnose._collect_normal_window_internal()[0]
+        second_result = diagnose._collect_normal_window_internal()[0]
+
+        np.testing.assert_array_equal(first_result, first - warmup)
+        np.testing.assert_array_equal(second_result, second - first)
+        np.testing.assert_array_equal(first_result + second_result, second - warmup)
+        self.assertEqual(diagnose._normal_window_index, 2)
+
+    def test_async_snapshot_orders_writer_staging_and_private_d2h(self):
+        calls = MagicMock()
+        diagnose = _make_diagnose(
+            enable_async=True,
+            snapshot_stream=calls.writer_stream,
+            normal_cumulative_stats=calls.live_counters,
+            _normal_snapshot_gpu=calls.gpu_staging,
+            _normal_snapshot_staged=calls.staged_event,
+            _normal_d2h_stream=calls.d2h_stream,
+            _normal_snapshot_cpu=calls.cpu_snapshot,
+            _normal_snapshot_ready=calls.ready_event)
+        with patch.object(
+                ds.torch.cuda, "stream",
+                side_effect=lambda _stream: nullcontext()), \
+                patch.object(
+                    ds.torch.cuda, "is_current_stream_capturing",
+                    return_value=False):
+            result = diagnose._snapshot_normal_cumulative_stats_internal()
+
+        self.assertIs(result, calls.cpu_snapshot)
+        self.assertEqual(calls.mock_calls, [
+            call.gpu_staging.copy_(calls.live_counters, non_blocking=True),
+            call.staged_event.record(calls.writer_stream),
+            call.d2h_stream.wait_event(calls.staged_event),
+            call.cpu_snapshot.copy_(calls.gpu_staging, non_blocking=True),
+            call.ready_event.record(calls.d2h_stream),
+            call.ready_event.synchronize(),
+        ])
 
 if __name__ == '__main__':
     unittest.main()

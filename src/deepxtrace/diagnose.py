@@ -21,7 +21,6 @@ import threading
 import time
 import uuid
 import os
-import sched
 import torch
 # better to add following code after import torch
 try:
@@ -34,6 +33,31 @@ import torch.distributed as dist
 import numpy as np
 from typing import Optional, Tuple, List, Dict, Any
 from logging.handlers import TimedRotatingFileHandler
+
+from .normal_diagnose import NormalDiagnoseConfig, NormalDiagnoser
+
+
+NORMAL_STATS_SCHEMA = (
+    # Notify probes: cumulative duration and cumulative count. Per-launch
+    # timer state is an internal DeepEP kernel scratch and is not exported.
+    "normal_notify_dispatch_full_kernel_duration_ns_stats",
+    "normal_notify_dispatch_full_kernel_count_stats",
+    "normal_cached_notify_dispatch_full_kernel_duration_ns_stats",
+    "normal_cached_notify_dispatch_full_kernel_count_stats",
+    "normal_cached_notify_combine_full_kernel_duration_ns_stats",
+    "normal_cached_notify_combine_full_kernel_count_stats",
+    # Dispatch probes.
+    "normal_dispatch_final_completion_cost_stats",
+    "normal_dispatch_final_completion_sample_count_stats",
+    "normal_dispatch_final_completion_token_count_stats",
+    "normal_dispatch_rdma_recv_completion_cost_stats",
+    "normal_dispatch_rdma_recv_completion_sample_count_stats",
+    "normal_dispatch_rdma_recv_completion_token_count_stats",
+    # Combine probes.
+    "normal_combine_logical_recv_completion_cost_stats",
+    "normal_combine_logical_recv_completion_sample_count_stats",
+    "normal_combine_logical_recv_completion_token_count_stats",
+)
 
 
 def _resolve_group_global_ranks(
@@ -66,6 +90,18 @@ def _create_cpu_group(global_ranks: Tuple[int, ...]) -> dist.ProcessGroup:
         ranks=list(global_ranks),
         backend='gloo',
         use_local_synchronization=True)
+
+
+def _resolve_normal_node_ids(
+        global_ranks: Tuple[int, ...]) -> Optional[Tuple[int, ...]]:
+    """Infer the node containing each EP rank from launcher topology."""
+    local_world_size = os.getenv("LOCAL_WORLD_SIZE")
+    if not local_world_size:
+        return None
+    ranks_per_node = int(local_world_size)
+    if ranks_per_node < 1:
+        raise ValueError("LOCAL_WORLD_SIZE must be positive")
+    return tuple(rank // ranks_per_node for rank in global_ranks)
 
 
 class Diagnose:
@@ -134,17 +170,21 @@ class Diagnose:
                                                     shape `[num_ranks, num_ranks]` and be typed as `torch.int64`.
         ll_combine_wait_recv_cost_stats: a cumulative wait time for receiving each token.
                                                    shape `[num_ranks, num_ranks]` and be typed as `torch.int64`.
-        normal_dispatch_wait_recv_cost_stats: a cumulative wait time for receiving each token.
-                                                        shape `[num_ranks, num_ranks]` and be typed as `torch.int64`.
-        normal_combine_wait_recv_cost_stats: a cumulative wait time for receiving each token.
-                                                       shape `[num_ranks, num_ranks]` and be typed as `torch.int64`.
-        gather_tensor: save all ranks diagnose stats to rank0.
+        normal_dispatch_final_completion_*_stats: local cost, token count, and sample count source vectors for final
+                                                       receiver completion, shape `[num_ranks]` and typed as `torch.int64`.
+        normal_dispatch_rdma_recv_completion_*_stats: local cost, token count, and sample count source-gateway
+                                                       vectors for RDMA gateway completion, shape `[num_ranks]` and
+                                                       typed as `torch.int64`.
+        normal_combine_logical_recv_completion_*_stats: local cost, token count, and sample count source vectors for
+                                                       logical source completion at the final receiver, shape
+                                                       `[num_ranks]` and typed as `torch.int64`.
         cpu_group: the communication of `gloo` group.
 
     Environment variables:
         DEEPEP_DIAGNOSE_ENABLE: determine diagnose enable switch from environment variable. Default 1.
         DEEPEP_DIAGNOSE_INTERVAL: controls the diagnose cycle period in seconds. Default 20.
-        DEEPEP_DIAGNOSE_WARMING_TIME: controls the diagnose start warming up time. Default same as 'DEEPEP_DIAGNOSE_INTERVAL'.
+        DEEPEP_DIAGNOSE_WARMING_TIME: controls the initial async warm-up period. Normal counters accumulated before
+            this boundary are excluded. Default same as 'DEEPEP_DIAGNOSE_INTERVAL'.
         DEEPEP_DIAGNOSE_SYNC_STEP: controls the diagnose step counter. Default: 580.
         DEEPEP_DIAGNOSE_LOG_PATH: set the output file path for diagnose logs. Default ".".
         DEEPEP_DIAGNOSE_LOG_DETAILS: determine output the diagnose details info. Default "0".
@@ -152,6 +192,9 @@ class Diagnose:
         DEEPEP_DIAGNOSE_THRESHOLD_ROW: determine threshold for abnormal rows. Default 3.0.
         DEEPEP_DIAGNOSE_THRESHOLD_POINT: determine threshold for abnormal individual points. Default 5.0.
         DEEPEP_DIAGNOSE_EXCLUDING_ZEROS: controls whether excluding zeros in diagnose_matrix. Default 0.
+        DEEPEP_DIAGNOSE_NORMAL_AXIS_SLOWDOWN_RATIO: minimum normal row/column slowdown ratio. Default 1.25.
+        DEEPEP_DIAGNOSE_NORMAL_POINT_SLOWDOWN_RATIO: minimum normal point slowdown ratio. Default 2.0.
+        DEEPEP_DIAGNOSE_NOTIFY_DURATION_RATIO: maximum duration/peer-median ratio for a late Notify rank. Default 0.25.
 
     """
 
@@ -161,7 +204,8 @@ class Diagnose:
             interval: int = 20,
             enable_ll_diagnose: bool = True,
             enable_normal_diagnose: bool = False,
-            enable_async: bool = False) -> None:
+            enable_async: bool = False,
+            snapshot_stream: Optional[torch.cuda.Stream] = None) -> None:
         """
         Initialize the diagnose.
 
@@ -171,6 +215,10 @@ class Diagnose:
             enable_ll_diagnose: enable low latency mode diagnose. Default `True`.
             enable_normal_diagnose: enable normal mode diagnose. Default `False`.
             enable_async: enable async diagnose mode. Default `False`.
+            snapshot_stream: CUDA stream that updates normal-mode counters. The
+                async collector uses this stream to take an ordered snapshot.
+                If `None`, async collection falls back to a best-effort direct
+                D2H copy on a private stream.
 
         """
 
@@ -208,6 +256,7 @@ class Diagnose:
         self.enable_ll_diagnose = enable_ll_diagnose and enable_diagnose
         self.enable_normal_diagnose = enable_normal_diagnose and enable_diagnose
         self.enable_async = enable_async
+        self.snapshot_stream = snapshot_stream
         # Controls the diagnose cycle period in seconds. Default: 20
         self.interval = int(os.getenv("DEEPEP_DIAGNOSE_INTERVAL", interval))
         # Controls the diagnose warming up time. Default: same as interval
@@ -220,6 +269,11 @@ class Diagnose:
         self.stop_diagnose = threading.Event()
 
         self.logger = Diagnose._setup_logger_internal(rank=self.rank)
+        if (self.enable_async and self.enable_normal_diagnose and
+                self.snapshot_stream is None):
+            self.logger.warning(
+                "[Diagnose] snapshot_stream=None: normal async diagnosis "
+                "uses unordered best-effort D2H snapshots")
         # TODO: Use pinned memory optimization
         if self.enable_ll_diagnose:
             self.ll_dispatch_wait_recv_cost_stats = torch.zeros(
@@ -228,10 +282,69 @@ class Diagnose:
                 (self.group_size, ), dtype=torch.int64, device='cuda')
             self.sync_ll_step_counter = np.uint64(0)
         if self.enable_normal_diagnose:
-            self.normal_dispatch_wait_recv_cost_stats = torch.zeros(
-                (self.group_size, ), dtype=torch.int64, device='cuda')
-            self.normal_combine_wait_recv_cost_stats = torch.zeros(
-                (self.group_size, ), dtype=torch.int64, device='cuda')
+            self._normal_diagnoser = NormalDiagnoser(
+                NormalDiagnoseConfig.from_env(),
+                node_ids=_resolve_normal_node_ids(
+                    self.group_global_ranks))
+            self._normal_window_index = 0
+            rank_vector_shape = (self.group_size, )
+            normal_stats_layout = (
+                ("normal_notify_full_kernel_duration_stats", (3, 2)),
+                ("normal_dispatch_final_completion_cost_stats", rank_vector_shape),
+                ("normal_dispatch_final_completion_sample_count_stats", rank_vector_shape),
+                ("normal_dispatch_final_completion_token_count_stats", rank_vector_shape),
+                ("normal_dispatch_rdma_recv_completion_cost_stats", rank_vector_shape),
+                ("normal_dispatch_rdma_recv_completion_sample_count_stats", rank_vector_shape),
+                ("normal_dispatch_rdma_recv_completion_token_count_stats", rank_vector_shape),
+                ("normal_combine_logical_recv_completion_cost_stats", rank_vector_shape),
+                ("normal_combine_logical_recv_completion_sample_count_stats", rank_vector_shape),
+                ("normal_combine_logical_recv_completion_token_count_stats", rank_vector_shape),
+            )
+            total_numel = sum(
+                int(np.prod(shape)) for _, shape in normal_stats_layout)
+            self.normal_cumulative_stats = torch.zeros(
+                total_numel, dtype=torch.int64, device='cuda')
+            self._normal_stats_layout = {}
+            offset = 0
+            for name, shape in normal_stats_layout:
+                numel = int(np.prod(shape))
+                tensor = self.normal_cumulative_stats[offset:offset + numel].view(shape)
+                setattr(self, name, tensor)
+                self._normal_stats_layout[name] = (offset, offset + numel, shape)
+                offset += numel
+            # Sync gathers the stable GPU snapshot on the original EP group.
+            # Async moves it to pinned host memory and gathers through Gloo.
+            self._normal_snapshot_gpu = torch.empty_like(
+                self.normal_cumulative_stats)
+            self._normal_snapshot_staged = torch.cuda.Event(
+                blocking=False, enable_timing=False)
+            if self.enable_async:
+                self._normal_snapshot_cpu = torch.empty(
+                    total_numel, dtype=torch.int64,
+                    device='cpu', pin_memory=True)
+                self._normal_d2h_stream = torch.cuda.Stream(
+                    device=self.normal_cumulative_stats.device)
+                self._normal_snapshot_ready = torch.cuda.Event(
+                    blocking=False, enable_timing=False)
+            self._normal_previous_totals = (
+                np.zeros((self.group_size, total_numel), dtype=np.int64)
+                if self.rank == 0 else None)
+
+            # The six notify counters are a contiguous view inside the normal
+            # cumulative block, so iteration and periodic snapshots share the
+            # same monotonic source counters.
+            self.normal_notify_dispatch_full_kernel_duration_ns_stats = \
+                self.normal_notify_full_kernel_duration_stats[0, 0].view(1)
+            self.normal_notify_dispatch_full_kernel_count_stats = \
+                self.normal_notify_full_kernel_duration_stats[0, 1].view(1)
+            self.normal_cached_notify_dispatch_full_kernel_duration_ns_stats = \
+                self.normal_notify_full_kernel_duration_stats[1, 0].view(1)
+            self.normal_cached_notify_dispatch_full_kernel_count_stats = \
+                self.normal_notify_full_kernel_duration_stats[1, 1].view(1)
+            self.normal_cached_notify_combine_full_kernel_duration_ns_stats = \
+                self.normal_notify_full_kernel_duration_stats[2, 0].view(1)
+            self.normal_cached_notify_combine_full_kernel_count_stats = \
+                self.normal_notify_full_kernel_duration_stats[2, 1].view(1)
             self.sync_normal_step_counter = np.uint64(0)
         if self.enable_ll_diagnose or self.enable_normal_diagnose:
             if self.rank == 0:
@@ -246,25 +359,15 @@ class Diagnose:
             dist.broadcast(
                 ubytes, src=self.root_global_rank, group=group)
             self.instance_id = uuid.UUID(bytes=ubytes.cpu().numpy().tobytes())
-            # Initialize the stats tensor
-            stats_list = [
-                self.ll_dispatch_wait_recv_cost_stats,
-                self.ll_combine_wait_recv_cost_stats]
-            # Using gloo to avoid affecting GPU communication when enable_async
-            # mode
-            self.cpu_group = _create_cpu_group(self.group_global_ranks)
-            stack_tensor = torch.stack(stats_list, dim=0)
-            target_device = "cpu" if enable_async else stack_tensor.device
-            self.gather_tensor = [
-                torch.zeros_like(
-                    stack_tensor, device=target_device) for _ in range(
-                    self.group_size)] if self.rank == 0 else None
+            self.cpu_group = (
+                _create_cpu_group(self.group_global_ranks)
+                if self.enable_async else None)
 
     def get_stats_ll_stats_tensor(self) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Get the cumulative wait time for receiving each token under low-latency mode for statistical purposes,
         which is useful for detecting and precisely localizing slow anomalies.
-        The shape `[num_ranks, num_ranks]` and be typed as `torch.int64`.
+        Each local tensor has shape `[num_ranks]` and dtype `torch.int64`.
 
         Returns:
             tuple[0]: ll_dispatch_wait_recv_cost_stats.
@@ -275,31 +378,24 @@ class Diagnose:
             self.ll_combine_wait_recv_cost_stats if self.enable_ll_diagnose else None)
 
     def get_stats_normal_stats_tensor(
-            self) -> Tuple[torch.Tensor, torch.Tensor]:
+            self) -> Tuple[torch.Tensor, ...]:
         """
-        Get the cumulative wait time for receiving each token under normal mode for statistical purposes,
-        which is useful for detecting and precisely localizing slow anomalies.
-        The shape `[num_ranks, num_ranks]` and be typed as `torch.int64`.
+        Get normal-mode completion and full-kernel timing statistics used to
+        detect and localize slow anomalies.
+
+        The active dispatch and combine completion tensors are local source
+        vectors. Gathering vector `v` from destination rank `d` reconstructs
+        the global matrix as `matrix[src, d] = v[src]`.
+        All counter tensors are cumulative views of one contiguous allocation;
+        producers must not reset them while this Diagnose instance is active.
 
         Returns:
-            tuple[0]: normal_dispatch_wait_recv_cost_stats.
-            tuple[1]: normal_combine_wait_recv_cost_stats.
+            A 15-item tuple ordered exactly as ``NORMAL_STATS_SCHEMA``:
+            notify probes first, then dispatch probes, then combine probes.
         """
-        return (
-            self.normal_dispatch_wait_recv_cost_stats if self.enable_normal_diagnose else None,
-            self.normal_combine_wait_recv_cost_stats if self.enable_normal_diagnose else None)
-
-    def get_all_stats_tensor(self):
-        """
-        Get the all ranks stats tensor.
-
-        Returns:
-            gather_tensor: the gather_tensor for the instance.
-        """
-        if not self.enable_ll_diagnose and not self.enable_normal_diagnose:
-            return None
-        return torch.stack(self.gather_tensor,
-                           dim=0).numpy() if self.rank == 0 else None
+        if not self.enable_normal_diagnose:
+            return (None,) * len(NORMAL_STATS_SCHEMA)
+        return tuple(getattr(self, name) for name in NORMAL_STATS_SCHEMA)
 
     def get_instance_id(self):
         """
@@ -309,6 +405,193 @@ class Diagnose:
             instance_id: diagnose instance id.
         """
         return self.instance_id
+
+    @staticmethod
+    def _unsigned_counter_delta(
+            current_totals: np.ndarray,
+            previous_totals: np.ndarray) -> np.ndarray:
+        """Return a rollover-safe delta for raw int64 counter bit patterns.
+
+        CUDA updates these counters through ``unsigned long long`` atomics while
+        PyTorch transports the same 64 bits as signed int64. Treating both
+        snapshots as uint64 makes a single 2**64 rollover transparent. A window
+        delta above INT64_MAX is rejected because it most likely means an epoch
+        reset or a mismatched snapshot, and cannot be represented by the
+        downstream diagnostic matrices.
+        """
+        if current_totals.shape != previous_totals.shape:
+            raise ValueError(
+                "cumulative counter snapshot shapes differ: "
+                f"{current_totals.shape} != {previous_totals.shape}")
+        current_bits = np.ascontiguousarray(
+            current_totals, dtype=np.int64).view(np.uint64)
+        previous_bits = np.ascontiguousarray(
+            previous_totals, dtype=np.int64).view(np.uint64)
+        delta_bits = np.subtract(
+            current_bits, previous_bits, dtype=np.uint64)
+        if np.any(delta_bits > np.uint64(np.iinfo(np.int64).max)):
+            raise OverflowError(
+                "cumulative counter delta exceeds INT64_MAX; "
+                "the producer epoch may have restarted or the snapshot "
+                "interval is too large")
+        return delta_bits.astype(np.int64)
+
+    def _snapshot_normal_cumulative_stats_internal(
+            self) -> Optional[torch.Tensor]:
+        """Take one snapshot of every normal cumulative counter.
+
+        Sync returns a stable GPU snapshot. Async copies that snapshot to pinned
+        host memory on a private stream before the Gloo gather.
+        """
+        stream = self.snapshot_stream
+        if stream is None:
+            if self.enable_async:
+                d2h_stream = self._normal_d2h_stream
+                with torch.cuda.stream(d2h_stream):
+                    self._normal_snapshot_cpu.copy_(
+                        self.normal_cumulative_stats, non_blocking=True)
+                    self._normal_snapshot_ready.record(d2h_stream)
+                self._normal_snapshot_ready.synchronize()
+                return self._normal_snapshot_cpu
+            torch.cuda.synchronize(self.normal_cumulative_stats.device)
+            stream = torch.cuda.current_stream(
+                self.normal_cumulative_stats.device)
+
+        with torch.cuda.stream(stream):
+            if torch.cuda.is_current_stream_capturing():
+                return None
+            self._normal_snapshot_gpu.copy_(
+                self.normal_cumulative_stats, non_blocking=True)
+            self._normal_snapshot_staged.record(stream)
+
+        if not self.enable_async:
+            self._normal_snapshot_staged.synchronize()
+            return self._normal_snapshot_gpu
+
+        d2h_stream = self._normal_d2h_stream
+        with torch.cuda.stream(d2h_stream):
+            d2h_stream.wait_event(self._normal_snapshot_staged)
+            self._normal_snapshot_cpu.copy_(
+                self._normal_snapshot_gpu, non_blocking=True)
+            self._normal_snapshot_ready.record(d2h_stream)
+        self._normal_snapshot_ready.synchronize()
+        return self._normal_snapshot_cpu
+
+    def _gather_normal_cumulative_totals_internal(
+            self) -> Optional[np.ndarray]:
+        local_snapshot = self._snapshot_normal_cumulative_stats_internal()
+        if local_snapshot is None:
+            return None
+
+        gathered = ([torch.empty_like(local_snapshot)
+                     for _ in range(self.group_size)]
+                    if self.rank == 0 else None)
+        dist.gather(
+            local_snapshot,
+            gather_list=gathered,
+            group=self.cpu_group if self.enable_async else self.group,
+            dst=self.root_global_rank)
+        if self.rank != 0:
+            return None
+        if gathered[0].is_cuda:
+            return torch.stack(
+                [tensor.cpu() for tensor in gathered], dim=0).numpy()
+        return np.stack([tensor.numpy() for tensor in gathered], axis=0)
+
+    def _normal_delta_view(
+            self, delta_totals: np.ndarray, name: str) -> np.ndarray:
+        start, end, shape = self._normal_stats_layout[name]
+        return delta_totals[:, start:end].reshape(
+            (delta_totals.shape[0],) + tuple(shape))
+
+    def _diagnose_normal_delta_internal(
+            self, delta_totals: np.ndarray) -> List[Dict[str, Any]]:
+        """Diagnose one complete cumulative-counter delta on rank 0.
+
+        Results are ordered as the three Notify probes, two Dispatch
+        completion probes, the Combine completion probe, and cross-probe
+        evidence correlation.  The positional stats schema itself is unchanged.
+        """
+        def matrix(name: str) -> np.ndarray:
+            # Gathered vectors are indexed [dst_rank, src_rank].
+            return self._normal_delta_view(delta_totals, name).T
+
+        notify = self._normal_delta_view(
+            delta_totals, "normal_notify_full_kernel_duration_stats")
+        notify_results = [
+            self._normal_diagnoser.diagnose_notify(
+                name, notify[:, index, 0], notify[:, index, 1])
+            for index, name in enumerate((
+                "notify_dispatch",
+                "cached_notify_dispatch",
+                "cached_notify_combine"))
+        ]
+        completion_inputs = (
+            (
+                "dispatch_final",
+                matrix("normal_dispatch_final_completion_cost_stats"),
+                matrix(
+                    "normal_dispatch_final_completion_sample_count_stats"),
+                matrix(
+                    "normal_dispatch_final_completion_token_count_stats"),
+            ),
+            (
+                "dispatch_rdma_recv",
+                matrix(
+                    "normal_dispatch_rdma_recv_completion_cost_stats"),
+                matrix(
+                    "normal_dispatch_rdma_recv_completion_sample_count_stats"),
+                matrix(
+                    "normal_dispatch_rdma_recv_completion_token_count_stats"),
+            ),
+            (
+                "combine_logical_recv",
+                matrix(
+                    "normal_combine_logical_recv_completion_cost_stats"),
+                matrix(
+                    "normal_combine_logical_recv_completion_sample_count_stats"),
+                matrix(
+                    "normal_combine_logical_recv_completion_token_count_stats"),
+            ),
+        )
+        completion_results = [
+            self._normal_diagnoser.diagnose_completion(
+                probe, cost, sample_count, token_count)
+            for probe, cost, sample_count, token_count in completion_inputs
+        ]
+        correlation = self._normal_diagnoser.correlate(
+            notify_results, completion_results)
+        results = notify_results + completion_results + [correlation]
+        for result in results:
+            self.logger.info(
+                f"[Diagnose] InstanceID: {self.instance_id} "
+                f"EPSize: {self.group_size}, normal diagnose: {result}")
+        return results
+
+    def _collect_normal_window_internal(self) -> List[Dict[str, Any]]:
+        current_totals = self._gather_normal_cumulative_totals_internal()
+        if self.rank != 0 or current_totals is None:
+            return []
+        delta_totals = self._unsigned_counter_delta(
+            current_totals, self._normal_previous_totals)
+        self._normal_window_index += 1
+        results = self._diagnose_normal_delta_internal(delta_totals)
+        self._normal_previous_totals = current_totals.copy()
+        return results
+
+    def _prime_normal_window_internal(self) -> None:
+        """Discard counters accumulated before the async warm-up boundary.
+
+        Normal counters are monotonic, so warm-up data is excluded by saving a
+        complete cumulative snapshot as the next window's starting point. No
+        diagnosis, baseline update, window indexing, or artifact export occurs.
+        """
+        current_totals = self._gather_normal_cumulative_totals_internal()
+        if self.rank == 0:
+            if current_totals is None:
+                raise RuntimeError(
+                    "normal warm-up boundary snapshot was not available")
+            self._normal_previous_totals = current_totals.copy()
 
     @staticmethod
     def _setup_logger_internal(
@@ -423,15 +706,8 @@ class Diagnose:
         self.ll_dispatch_wait_recv_cost_stats.zero_()
         self.ll_combine_wait_recv_cost_stats.zero_()
 
-    def _reset_normal_stats(self):
-        # Make normal dispatch/combine stats tensor zero
-        self.normal_dispatch_wait_recv_cost_stats.zero_()
-        self.normal_combine_wait_recv_cost_stats.zero_()
-
     def _diagnose_internal(self):
-        scheduler = sched.scheduler(time.time, time.sleep)
-
-        def run_diagnose():
+        def run_diagnose(prime_normal=False):
             try:
                 if self.enable_ll_diagnose:
                     self._gather_diagnose_stats_internal(
@@ -440,59 +716,141 @@ class Diagnose:
                     self._reset_ll_stats()
 
                 if self.enable_normal_diagnose:
-                    self._gather_diagnose_stats_internal(
-                        [self.normal_dispatch_wait_recv_cost_stats,
-                         self.normal_combine_wait_recv_cost_stats])
-                    self._reset_normal_stats()
+                    if prime_normal:
+                        self._prime_normal_window_internal()
+                    else:
+                        self._collect_normal_window_internal()
 
             except Exception as e:
                 self.logger.info(
                     f"[Diagnose] InstanceID: {self.instance_id} EPSize: {self.group_size} Rank: {self.rank} dist error: {e}, diagnose thread exit.")
                 logging.shutdown()
-                return
-
-            if not self.stop_diagnose.is_set():
-                scheduler.enter(self.interval, 0, run_diagnose)
+                return False
+            return True
 
         # Wait for the main program to warm up, such as inference engine JIT or
         # graph pattern compilation time.
-        scheduler.enter(self.warm_time, 0, run_diagnose)
-        scheduler.run()
+        if self.stop_diagnose.wait(self.warm_time):
+            return
+        if self.enable_normal_diagnose:
+            # Establish the cumulative-counter boundary after warm-up without
+            # diagnosing or teaching the baseline from warm-up activity.
+            if not run_diagnose(prime_normal=True):
+                return
+            if self.stop_diagnose.wait(self.interval):
+                return
+        while not self.stop_diagnose.is_set():
+            if not run_diagnose():
+                return
+            if self.stop_diagnose.wait(self.interval):
+                return
 
     def _gather_diagnose_stats_internal(
-            self, stats_list) -> List[Dict[str, Any]]:
+            self, stats_list, count_stats_list=None, names=None, matrix_labels=None, value_labels=None) -> List[Dict[str, Any]]:
         results: List[Dict[str, Any]] = []
         if torch.cuda.is_current_stream_capturing():
             return results
         if not self.enable_async:
             group = self.group
             stats_tensor = torch.stack(stats_list, dim=0)   # (N, num_ranks)
+            count_tensor = torch.stack(
+                count_stats_list, dim=0) if count_stats_list is not None else None
         else:
             group = self.cpu_group
             stats_tensor = torch.stack(
                 stats_list, dim=0).cpu()   # (N, num_ranks)
+            count_tensor = torch.stack(
+                count_stats_list, dim=0).cpu() if count_stats_list is not None else None
+        gather_tensor = [
+            torch.zeros_like(stats_tensor) for _ in range(
+                self.group_size)] if self.rank == 0 else None
         dist.gather(
             stats_tensor,
-            gather_list=self.gather_tensor,
+            gather_list=gather_tensor,
             group=group,
             dst=self.root_global_rank)
+        count_gather_tensor = None
+        if count_tensor is not None:
+            count_gather_tensor = [
+                torch.zeros_like(count_tensor) for _ in range(
+                    self.group_size)] if self.rank == 0 else None
+            dist.gather(
+                count_tensor,
+                gather_list=count_gather_tensor,
+                group=group,
+                dst=self.root_global_rank)
         # The numpy is not permitted when stream is capturing
         if self.rank == 0 and (not torch.cuda.is_current_stream_capturing()):
-            if self.gather_tensor[0].is_cuda:
+            if gather_tensor[0].is_cuda:
                 stats_arr = torch.stack(
-                    [it.cpu() for it in self.gather_tensor], dim=0).numpy()
+                    [it.cpu() for it in gather_tensor], dim=0).numpy()
             else:
-                stats_arr = torch.stack(self.gather_tensor, dim=0).numpy()
-            for i, name in enumerate(["Dispatch", "Combine"]):
-                res = Diagnose.diagnose_matrix(
-                    stats_arr[:, i, :], thres_col=self.thres_col, thres_row=self.thres_row, thres_point=self.thres_point, excluding_zeros=self.excluding_zeros)
-                results.append(res)
-                self.logger.info(
-                    f"[Diagnose] InstanceID: {self.instance_id} EPSize: {self.group_size}, diagnose: {res}, {name} Wait Recv Cost Per Token Matrix[src_rank, dst_rank]")
-                if self.enable_details:
-                    for idx, row in enumerate(stats_arr[:, i, :]):
-                        self.logger.info(
-                            f"rank={idx} [{' '.join(f'{val:8d}' for val in row)}]")
+                stats_arr = torch.stack(gather_tensor, dim=0).numpy()
+            count_arr = None
+            if count_gather_tensor is not None:
+                if count_gather_tensor[0].is_cuda:
+                    count_arr = torch.stack(
+                        [it.cpu() for it in count_gather_tensor], dim=0).numpy()
+                else:
+                    count_arr = torch.stack(count_gather_tensor, dim=0).numpy()
+            results = self._diagnose_gathered_stats_internal(
+                stats_arr,
+                count_arr=count_arr,
+                names=names,
+                matrix_labels=matrix_labels,
+                value_labels=value_labels)
+        return results
+
+    def _diagnose_gathered_stats_internal(
+            self,
+            stats_arr: np.ndarray,
+            count_arr: Optional[np.ndarray] = None,
+            names=None,
+            matrix_labels=None,
+            value_labels=None) -> List[Dict[str, Any]]:
+        results: List[Dict[str, Any]] = []
+        if names is None:
+            names = ["DispatchFinalCompletion", "Combine"]
+            if stats_arr.shape[1] <= 2:
+                names = ["Dispatch", "Combine"]
+        for i, name in enumerate(names[:stats_arr.shape[1]]):
+            if stats_arr.ndim == 3:
+                cost_matrix = stats_arr[:, i, :].T
+                count_matrix = count_arr[:, i, :].T if count_arr is not None else None
+            elif stats_arr.ndim == 4:
+                cost_matrix = stats_arr[:, i, :, :].sum(axis=0)
+                count_matrix = count_arr[:, i, :, :].sum(axis=0) if count_arr is not None else None
+            else:
+                raise RuntimeError(
+                    f"Unsupported diagnose stats shape: {stats_arr.shape}")
+            if count_matrix is not None:
+                matrix = np.divide(
+                    cost_matrix,
+                    count_matrix,
+                    out=np.zeros_like(cost_matrix, dtype=np.float64),
+                    where=count_matrix != 0)
+            else:
+                matrix = cost_matrix
+            res = Diagnose.diagnose_matrix(
+                matrix,
+                thres_col=self.thres_col,
+                thres_row=self.thres_row,
+                thres_point=self.thres_point,
+                excluding_zeros=self.excluding_zeros)
+            results.append(res)
+            matrix_label = "src_rank, dst_rank"
+            if matrix_labels is not None and i < len(matrix_labels):
+                matrix_label = matrix_labels[i]
+            value_label = "Wait Recv Cost Per Token"
+            if value_labels is not None and i < len(value_labels):
+                value_label = value_labels[i]
+            self.logger.info(
+                f"[Diagnose] InstanceID: {self.instance_id} EPSize: {self.group_size}, "
+                f"diagnose: {res}, {name} {value_label} Matrix[{matrix_label}]")
+            if self.enable_details:
+                for idx, row in enumerate(matrix):
+                    self.logger.info(
+                        f"rank={idx} [{' '.join(f'{val:8.2f}' for val in row)}]")
         return results
 
     def diagnose_ll_sync(self, diagnose_step: int = 0) -> List[Dict[str, Any]]:
@@ -509,9 +867,8 @@ class Diagnose:
         Failing to do so can result in deadlocks or hangs due to distributed synchronization.
 
         Returns:
-            List[Dict[str, Any]]: A list containing diagnosis information for dispatch and combine.
-                                  Each element corresponds to one phase and includes
-                                  abnormal columns, rows, and points.
+            List[Dict[str, Any]]: A list containing low-latency Dispatch and
+                Combine row, column, and point diagnosis results.
         """
         assert self.enable_async is False, "diagnose_ll_sync() can only be called when 'self.enable_async' is False."
         if not self.enable_ll_diagnose:
@@ -534,8 +891,8 @@ class Diagnose:
         """
         Perform synchronous diagnosis for normal DeepEP mode every `step_round` steps.
 
-        This method runs synchronously and returns diagnosis results for
-        both dispatch and combine phases.
+        This method runs synchronously and returns semantic Notify, Dispatch,
+        Combine, and cross-probe correlation results.
         All diagnosis results are gathered to rank 0.
 
         Notes:
@@ -544,9 +901,9 @@ class Diagnose:
         Failing to do so can result in deadlocks or hangs due to distributed synchronization.
 
         Returns:
-            List[Dict[str, Any]]: A list containing diagnosis information for dispatch and combine.
-                                  Each element corresponds to one phase and includes
-                                  abnormal columns, rows, and points.
+            List[Dict[str, Any]]: On rank 0, seven structured results ordered
+                as Notify, Dispatch, Combine, and evidence correlation. Other
+                ranks return an empty list after contributing their counters.
         """
         assert self.enable_async is False, "diagnose_normal_sync() can only be called when 'self.enable_async' is False."
         if not self.enable_normal_diagnose:
@@ -558,14 +915,7 @@ class Diagnose:
         if self.sync_normal_step_counter % step_round != 0:
             return None
 
-        res = self._gather_diagnose_stats_internal(
-            [
-                self.normal_dispatch_wait_recv_cost_stats,
-                self.normal_combine_wait_recv_cost_stats])
-
-        # Make normal dispatch/combine stats tensor zero
-        self._reset_normal_stats()
-        return res
+        return self._collect_normal_window_internal()
 
     def start_async_diagnose(self):
         """
@@ -582,9 +932,12 @@ class Diagnose:
         if not self.enable_ll_diagnose and not self.enable_normal_diagnose:
             return None
 
-        t = threading.Thread(target=self._diagnose_internal, daemon=True)
-        t.start()
-        return t
+        self._diagnose_thread = threading.Thread(
+            target=self._diagnose_internal,
+            name="deepxtrace-periodic-diagnose",
+            daemon=True)
+        self._diagnose_thread.start()
+        return self._diagnose_thread
 
     def stop_async_diagnose(self):
         """
@@ -598,3 +951,7 @@ class Diagnose:
             return None
 
         self.stop_diagnose.set()
+        diagnose_thread = getattr(self, "_diagnose_thread", None)
+        if diagnose_thread is not None and diagnose_thread is not threading.current_thread():
+            diagnose_thread.join(timeout=5.0)
+            self._diagnose_thread = None
