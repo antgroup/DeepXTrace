@@ -34,6 +34,10 @@ import numpy as np
 from typing import Optional, Tuple, List, Dict, Any
 from logging.handlers import TimedRotatingFileHandler
 
+from .normal_artifact import (
+    NormalExportConfig,
+    NormalWindowExporter,
+)
 from .normal_diagnose import NormalDiagnoseConfig, NormalDiagnoser
 
 
@@ -112,7 +116,7 @@ def _create_cpu_group(global_ranks: Tuple[int, ...]) -> dist.ProcessGroup:
 
 def _resolve_normal_node_ids(
         global_ranks: Tuple[int, ...]) -> Optional[Tuple[int, ...]]:
-    """Infer the node containing each EP rank from launcher topology."""
+    """Infer the node containing each EP rank from the launcher topology."""
     local_world_size = os.getenv("LOCAL_WORLD_SIZE")
     if not local_world_size:
         return None
@@ -214,6 +218,10 @@ class Diagnose:
         DEEPEP_DIAGNOSE_NORMAL_AXIS_SLOWDOWN_RATIO: minimum normal row/column slowdown ratio. Default 1.25.
         DEEPEP_DIAGNOSE_NORMAL_POINT_SLOWDOWN_RATIO: minimum normal point slowdown ratio. Default 2.0.
         DEEPEP_DIAGNOSE_NOTIFY_DURATION_RATIO: maximum duration/peer-median ratio for a late Notify rank. Default 0.25.
+        DEEPEP_DIAGNOSE_NORMAL_EXPORT: export structured normal-window artifacts. Default 0.
+        DEEPEP_DIAGNOSE_NORMAL_EXPORT_PATH: artifact output directory. Default log path or ".".
+        DEEPEP_DIAGNOSE_NORMAL_EXPORT_EVERY: export every N normal windows. Default 1.
+        DEEPEP_DIAGNOSE_NORMAL_EXPORT_KEEP: artifacts retained per diagnose instance. Default 10.
 
     """
 
@@ -249,6 +257,8 @@ class Diagnose:
             "DEEPEP_DIAGNOSE_ENABLE", "1").lower() not in (
             "0", "false", "off")
 
+        # Level 1 emits every probe detail together with full normal-mode
+        # vectors and raw completion matrices.
         self.log_detail_level = _parse_log_detail_level(os.getenv(
             "DEEPEP_DIAGNOSE_LOG_DETAILS", "0"))
         self.enable_details = self.log_detail_level >= 1
@@ -304,6 +314,8 @@ class Diagnose:
                 NormalDiagnoseConfig.from_env(),
                 node_ids=_resolve_normal_node_ids(
                     self.group_global_ranks))
+            self._normal_exporter = NormalWindowExporter(
+                NormalExportConfig.from_env())
             self._normal_window_index = 0
             rank_vector_shape = (self.group_size, )
             normal_stats_layout = (
@@ -330,16 +342,20 @@ class Diagnose:
                 setattr(self, name, tensor)
                 self._normal_stats_layout[name] = (offset, offset + numel, shape)
                 offset += numel
-            # Sync gathers the stable GPU snapshot on the original EP group.
-            # Async moves it to pinned host memory and gathers through Gloo.
+            # Both modes take one ordered D2D copy on the writer/DeepEP
+            # communication stream. Sync gathers this stable GPU buffer on the
+            # original NCCL EP group. Async moves it to pinned CPU memory on a
+            # private stream before gathering through Gloo.
             self._normal_snapshot_gpu = torch.empty_like(
                 self.normal_cumulative_stats)
             self._normal_snapshot_staged = torch.cuda.Event(
                 blocking=False, enable_timing=False)
             if self.enable_async:
                 self._normal_snapshot_cpu = torch.empty(
-                    total_numel, dtype=torch.int64,
-                    device='cpu', pin_memory=True)
+                    total_numel,
+                    dtype=torch.int64,
+                    device='cpu',
+                    pin_memory=True)
                 self._normal_d2h_stream = torch.cuda.Stream(
                     device=self.normal_cumulative_stats.device)
                 self._normal_snapshot_ready = torch.cuda.Event(
@@ -377,6 +393,9 @@ class Diagnose:
             dist.broadcast(
                 ubytes, src=self.root_global_rank, group=group)
             self.instance_id = uuid.UUID(bytes=ubytes.cpu().numpy().tobytes())
+            # Async collection gathers CPU-resident snapshots through Gloo so
+            # the background thread does not issue collectives on DeepEP's
+            # NCCL group. Sync collection remains on the original EP group.
             self.cpu_group = (
                 _create_cpu_group(self.group_global_ranks)
                 if self.enable_async else None)
@@ -458,8 +477,11 @@ class Diagnose:
             self) -> Optional[torch.Tensor]:
         """Take one snapshot of every normal cumulative counter.
 
-        Sync returns a stable GPU snapshot. Async copies that snapshot to pinned
-        host memory on a private stream before the Gloo gather.
+        Sync collection returns a stable GPU snapshot after waiting for the
+        writer-stream D2D boundary; the caller gathers it on the original NCCL
+        EP group. Async collection moves the stable snapshot to pinned CPU
+        storage on a private stream for Gloo gather. Without a writer stream,
+        async collection uses an explicitly best-effort direct D2H copy.
         """
         stream = self.snapshot_stream
         if stream is None:
@@ -471,6 +493,9 @@ class Diagnose:
                     self._normal_snapshot_ready.record(d2h_stream)
                 self._normal_snapshot_ready.synchronize()
                 return self._normal_snapshot_cpu
+
+            # The caller owns the sync boundary, but without the writer stream
+            # only a device-wide wait can order earlier counter updates.
             torch.cuda.synchronize(self.normal_cumulative_stats.device)
             stream = torch.cuda.current_stream(
                 self.normal_cumulative_stats.device)
@@ -483,6 +508,8 @@ class Diagnose:
             self._normal_snapshot_staged.record(stream)
 
         if not self.enable_async:
+            # Sync mode may block the caller. Waiting on the staged event makes
+            # the D2D snapshot complete before NCCL reads the stable buffer.
             self._normal_snapshot_staged.synchronize()
             return self._normal_snapshot_gpu
 
@@ -564,7 +591,7 @@ class Diagnose:
         return value
 
     def _normal_log_detail_level_internal(self) -> int:
-        """Return the configured level while supporting older fixtures."""
+        """Return the configured level while supporting older test fixtures."""
         if hasattr(self, "log_detail_level"):
             return int(self.log_detail_level)
         return 1 if getattr(self, "enable_details", False) else 0
@@ -575,7 +602,7 @@ class Diagnose:
             window_index: int,
             values_by_probe: Optional[
                 Dict[str, Dict[str, Any]]] = None) -> None:
-        """Log one compact window summary and requested probe details."""
+        """Log one compact window summary and the requested probe details."""
         probe_results = [
             result for result in results
             if result.get("probe") != "normal_correlation"
@@ -632,9 +659,13 @@ class Diagnose:
             # Gathered vectors are indexed [dst_rank, src_rank].
             return self._normal_delta_view(delta_totals, name).T
 
+        exporter = getattr(self, "_normal_exporter", None)
         window_index = getattr(self, "_normal_window_index", 0)
         values_by_probe: Optional[Dict[str, Dict[str, Any]]] = (
             {} if self._normal_log_detail_level_internal() >= 1 else None)
+        export_arrays: Optional[Dict[str, np.ndarray]] = (
+            {} if exporter is not None and
+            exporter.should_export(window_index) else None)
         notify = self._normal_delta_view(
             delta_totals, "normal_notify_full_kernel_duration_stats")
         notify_results = []
@@ -652,6 +683,12 @@ class Diagnose:
                     "shape": [int(duration_sum.size)],
                     "duration_ns": result["metrics"]["duration_ns"],
                 }
+            if export_arrays is not None:
+                export_arrays[f"{name}_duration_sum_ns"] = duration_sum
+                export_arrays[f"{name}_count"] = count
+                export_arrays[f"{name}_duration_ns"] = np.asarray(
+                    result["metrics"]["duration_ns"], dtype=np.float64)
+
         completion_inputs = (
             (
                 "dispatch_final",
@@ -692,11 +729,40 @@ class Diagnose:
                     "sample_count": sample_count.tolist(),
                     "token_count": token_count.tolist(),
                 }
+            if export_arrays is not None:
+                export_arrays[f"{probe}_cost_sum_cycles"] = cost
+                export_arrays[f"{probe}_sample_count"] = sample_count
+                export_arrays[f"{probe}_token_count"] = token_count
+                export_arrays[
+                    f"{probe}_cost_per_sample_cycles"] = np.divide(
+                        cost,
+                        sample_count,
+                        out=np.zeros_like(cost, dtype=np.float64),
+                        where=sample_count > 0)
+
         correlation = self._normal_diagnoser.correlate(
             notify_results, completion_results)
         results = notify_results + completion_results + [correlation]
         self._log_normal_results_internal(
             results, window_index, values_by_probe)
+
+        if export_arrays is not None:
+            try:
+                artifact_path = exporter.export(
+                    instance_id=str(self.instance_id),
+                    ep_size=self.group_size,
+                    window_index=window_index,
+                    arrays=export_arrays)
+                if artifact_path is not None:
+                    self.logger.info(
+                        f"[Diagnose] InstanceID: {self.instance_id} "
+                        f"EPSize: {self.group_size}, normal artifact: "
+                        f"{artifact_path}")
+            except Exception as error:
+                self.logger.warning(
+                    f"[Diagnose] InstanceID: {self.instance_id} "
+                    f"EPSize: {self.group_size}, normal artifact export "
+                    f"failed: {error}")
         return results
 
     def _collect_normal_window_internal(self) -> List[Dict[str, Any]]:
@@ -705,7 +771,8 @@ class Diagnose:
             return []
         delta_totals = self._unsigned_counter_delta(
             current_totals, self._normal_previous_totals)
-        self._normal_window_index += 1
+        self._normal_window_index = getattr(
+            self, "_normal_window_index", 0) + 1
         results = self._diagnose_normal_delta_internal(delta_totals)
         self._normal_previous_totals = current_totals.copy()
         return results
