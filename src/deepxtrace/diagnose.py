@@ -60,6 +60,24 @@ NORMAL_STATS_SCHEMA = (
 )
 
 
+def _parse_log_detail_level(value: str) -> int:
+    """Parse the shared LL/Normal log-detail level."""
+    normalized = value.strip().lower()
+    if normalized in ("false", "off", "no"):
+        return 0
+    if normalized in ("true", "on", "yes"):
+        return 1
+    try:
+        level = int(normalized)
+    except ValueError as error:
+        raise ValueError(
+            "DEEPEP_DIAGNOSE_LOG_DETAILS must be 0 or 1") from error
+    if level not in (0, 1):
+        raise ValueError(
+            "DEEPEP_DIAGNOSE_LOG_DETAILS must be 0 or 1")
+    return level
+
+
 def _resolve_group_global_ranks(
         group: dist.ProcessGroup) -> Tuple[int, ...]:
     """Return global ranks ordered by their rank within ``group``."""
@@ -187,7 +205,8 @@ class Diagnose:
             this boundary are excluded. Default same as 'DEEPEP_DIAGNOSE_INTERVAL'.
         DEEPEP_DIAGNOSE_SYNC_STEP: controls the diagnose step counter. Default: 580.
         DEEPEP_DIAGNOSE_LOG_PATH: set the output file path for diagnose logs. Default ".".
-        DEEPEP_DIAGNOSE_LOG_DETAILS: determine output the diagnose details info. Default "0".
+        DEEPEP_DIAGNOSE_LOG_DETAILS: detail level: 0 for compact logs and 1 for all probe details plus full normal
+            vectors/matrices. Default "0".
         DEEPEP_DIAGNOSE_THRESHOLD_COL: determine threshold for abnormal columns. Default 3.0.
         DEEPEP_DIAGNOSE_THRESHOLD_ROW: determine threshold for abnormal rows. Default 3.0.
         DEEPEP_DIAGNOSE_THRESHOLD_POINT: determine threshold for abnormal individual points. Default 5.0.
@@ -230,10 +249,9 @@ class Diagnose:
             "DEEPEP_DIAGNOSE_ENABLE", "1").lower() not in (
             "0", "false", "off")
 
-        # Determine diagnose enable switch from environment variable
-        self.enable_details = os.getenv(
-            "DEEPEP_DIAGNOSE_LOG_DETAILS", "0").lower() not in (
-            "0", "false", "off")
+        self.log_detail_level = _parse_log_detail_level(os.getenv(
+            "DEEPEP_DIAGNOSE_LOG_DETAILS", "0"))
+        self.enable_details = self.log_detail_level >= 1
 
         # Determine threshold for abnormal columns
         self.thres_col = float(os.getenv("DEEPEP_DIAGNOSE_THRESHOLD_COL", 3.0))
@@ -504,6 +522,104 @@ class Diagnose:
         return delta_totals[:, start:end].reshape(
             (delta_totals.shape[0],) + tuple(shape))
 
+    @staticmethod
+    def _normal_log_detail_view(
+            result: Dict[str, Any]) -> Dict[str, Any]:
+        """Build a compact probe-keyed view for normal detail logs."""
+        if result.get("kind") != "notify":
+            return {
+                key: value
+                for key, value in result.items()
+                if key != "kind"
+            }
+        metrics = result.get("metrics", {})
+        return {
+            "probe": result.get("probe"),
+            "status": result.get("status"),
+            "reference_duration_ns": metrics.get(
+                "reference_duration_ns", 0.0),
+            "late_ranks": result.get("late_ranks", []),
+        }
+
+    @staticmethod
+    def _round_normal_log_floats(value: Any) -> Any:
+        """Round displayed floats without changing diagnosis results."""
+        if isinstance(value, (float, np.floating)):
+            return round(float(value), 2)
+        if isinstance(value, dict):
+            return {
+                key: Diagnose._round_normal_log_floats(item)
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [
+                Diagnose._round_normal_log_floats(item)
+                for item in value
+            ]
+        if isinstance(value, tuple):
+            return tuple(
+                Diagnose._round_normal_log_floats(item)
+                for item in value
+            )
+        return value
+
+    def _normal_log_detail_level_internal(self) -> int:
+        """Return the configured level while supporting older fixtures."""
+        if hasattr(self, "log_detail_level"):
+            return int(self.log_detail_level)
+        return 1 if getattr(self, "enable_details", False) else 0
+
+    def _log_normal_results_internal(
+            self,
+            results: List[Dict[str, Any]],
+            window_index: int,
+            values_by_probe: Optional[
+                Dict[str, Dict[str, Any]]] = None) -> None:
+        """Log one compact window summary and requested probe details."""
+        probe_results = [
+            result for result in results
+            if result.get("probe") != "normal_correlation"
+        ]
+        correlation = next(
+            (result for result in results
+             if result.get("probe") == "normal_correlation"),
+            {})
+        summary = self._round_normal_log_floats({
+            "diagnosis_status": correlation.get("status", "unknown"),
+            "probe_statuses": {
+                result.get("probe", "unknown"):
+                    result.get("status", "unknown")
+                for result in probe_results
+            },
+            "incidents": correlation.get("incidents", []),
+        })
+        log_prefix = (
+            f"[Diagnose] InstanceID: {self.instance_id} "
+            f"EPSize: {self.group_size} "
+            f"WindowIndex: {int(window_index)}")
+        self.logger.info(f"{log_prefix}, normal summary: {summary}")
+
+        detail_level = self._normal_log_detail_level_internal()
+        detail_results = (
+            probe_results if detail_level >= 1 else
+            [result for result in probe_results
+             if result.get("status") != "ok"])
+        for result in detail_results:
+            detail = self._round_normal_log_floats(
+                self._normal_log_detail_view(result))
+            self.logger.info(f"{log_prefix}, normal detail: {detail}")
+            if detail_level < 1 or values_by_probe is None:
+                continue
+            values = values_by_probe.get(result.get("probe"))
+            if values is None:
+                continue
+            payload = self._round_normal_log_floats({
+                "probe": result.get("probe"),
+                **values,
+            })
+            self.logger.info(
+                f"{log_prefix}, normal values: {payload}")
+
     def _diagnose_normal_delta_internal(
             self, delta_totals: np.ndarray) -> List[Dict[str, Any]]:
         """Diagnose one complete cumulative-counter delta on rank 0.
@@ -516,16 +632,26 @@ class Diagnose:
             # Gathered vectors are indexed [dst_rank, src_rank].
             return self._normal_delta_view(delta_totals, name).T
 
+        window_index = getattr(self, "_normal_window_index", 0)
+        values_by_probe: Optional[Dict[str, Dict[str, Any]]] = (
+            {} if self._normal_log_detail_level_internal() >= 1 else None)
         notify = self._normal_delta_view(
             delta_totals, "normal_notify_full_kernel_duration_stats")
-        notify_results = [
-            self._normal_diagnoser.diagnose_notify(
-                name, notify[:, index, 0], notify[:, index, 1])
-            for index, name in enumerate((
+        notify_results = []
+        for index, name in enumerate((
                 "notify_dispatch",
                 "cached_notify_dispatch",
-                "cached_notify_combine"))
-        ]
+                "cached_notify_combine")):
+            duration_sum = notify[:, index, 0]
+            count = notify[:, index, 1]
+            result = self._normal_diagnoser.diagnose_notify(
+                name, duration_sum, count)
+            notify_results.append(result)
+            if values_by_probe is not None:
+                values_by_probe[name] = {
+                    "shape": [int(duration_sum.size)],
+                    "duration_ns": result["metrics"]["duration_ns"],
+                }
         completion_inputs = (
             (
                 "dispatch_final",
@@ -554,18 +680,23 @@ class Diagnose:
                     "normal_combine_logical_recv_completion_token_count_stats"),
             ),
         )
-        completion_results = [
-            self._normal_diagnoser.diagnose_completion(
-                probe, cost, sample_count, token_count)
-            for probe, cost, sample_count, token_count in completion_inputs
-        ]
+        completion_results = []
+        for probe, cost, sample_count, token_count in completion_inputs:
+            completion_results.append(
+                self._normal_diagnoser.diagnose_completion(
+                    probe, cost, sample_count, token_count))
+            if values_by_probe is not None:
+                values_by_probe[probe] = {
+                    "shape": list(cost.shape),
+                    "cost_sum_cycles": cost.tolist(),
+                    "sample_count": sample_count.tolist(),
+                    "token_count": token_count.tolist(),
+                }
         correlation = self._normal_diagnoser.correlate(
             notify_results, completion_results)
         results = notify_results + completion_results + [correlation]
-        for result in results:
-            self.logger.info(
-                f"[Diagnose] InstanceID: {self.instance_id} "
-                f"EPSize: {self.group_size}, normal diagnose: {result}")
+        self._log_normal_results_internal(
+            results, window_index, values_by_probe)
         return results
 
     def _collect_normal_window_internal(self) -> List[Dict[str, Any]]:
