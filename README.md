@@ -38,6 +38,57 @@ A cross-platform analysis module that identifies slow-rank bottlenecks across GP
 python setup.py bdist_wheel
 ```
 
+### Normal-mode integration
+
+DeepXTrace 0.2 exposes a stable positional normal-stats contract through the
+module-level `NORMAL_STATS_SCHEMA` tuple and
+`Diagnose.get_stats_normal_stats_tensor()`. Compatible DeepEP integrations
+validate the named field order before passing the cumulative probe tensors to
+the communication kernels.
+
+Normal mode supports two collection schedules:
+
+- synchronous collection, where every EP rank stages counters on the DeepEP
+  writer stream and calls `Buffer.diagnose_normal_sync()` at the same logical
+  step; the stable GPU snapshots are gathered on the original NCCL EP group;
+- asynchronous collection, where DeepXTrace snapshots cumulative counters in
+  the background using the DeepEP communication stream for ordering, then
+  gathers CPU snapshots through a matching Gloo group.
+
+Normal logging emits one compact summary for every completed window. By
+default, only probes whose status is not `ok` are expanded. Set
+`DEEPEP_DIAGNOSE_LOG_DETAILS=1` to expand all six probe results and emit the
+complete Notify duration vectors plus the raw `cost_sum_cycles`,
+`sample_count`, and `token_count` matrices for all three Completion probes.
+Every probe detail is immediately followed by exactly one values record; a
+Completion values record contains all three matrices. Completion matrices use
+`[src_rank][dst_rank]` orientation. The final cross-probe correlation is
+already included in the summary and is not repeated as a detail. Displayed
+floating-point values are rounded to two decimal places; raw integer matrices
+are logged exactly.
+
+Structured window export is optional and is disabled by default:
+
+```shell
+export DEEPEP_DIAGNOSE_NORMAL_EXPORT=1
+export DEEPEP_DIAGNOSE_NORMAL_EXPORT_PATH=/tmp/deepxtrace
+export DEEPEP_DIAGNOSE_NORMAL_EXPORT_EVERY=1
+export DEEPEP_DIAGNOSE_NORMAL_EXPORT_KEEP=10
+```
+
+Generate the standard three-panel Notify chart and three Completion charts from
+one exported window:
+
+```shell
+PYTHONPATH=src python3 tools/deepxtrace_heatmap.py \
+    /tmp/deepxtrace/normal_window_<instance>_000001.npz \
+    --all \
+    --output-dir /tmp/deepxtrace/heatmaps
+```
+
+Normal mode accepts structured `.npz` window artifacts. The legacy text parser
+is retained only for LL matrix logs.
+
 ### Example use in DeepEP Low-Latency (LL) mode
 
 DeepXTrace implements two diagnostic modes: synchronous for maximum accuracy and asynchronous for higher performance, as illustrated in the sample code below.

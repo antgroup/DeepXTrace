@@ -12,3 +12,7 @@ venv/
 # due to using nox and pytest
 .nox
 .cache
+
+# Generated visualization artifacts
+/tools/*_heatmap.png
+/tools/*_matrix.log

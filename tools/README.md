@@ -7,9 +7,14 @@ A Python tool for generating professional heatmap visualizations from matrix dat
 ## Features
 
 - **Automatic Data Parsing**: Extracts matrix data from log files with bracketed number sequences
-- **Customizable Heatmaps**: 
-  - Adjustable cell sizes and figure dimensions
-  - Log-scale value transformation
+- **Stable Default Layout**:
+  - Matrix heatmaps use the report-compatible `15×5`, `cell_ratio=1.5`
+  - Notify heatmaps use the report-compatible `15×8`, `cell_ratio=1.4`
+  - Notify colorbars use explicit values in one shared unit without offsets
+  - Size and DPI overrides require an explicit `--layout custom`
+- **Customizable Heatmaps**:
+  - Adjustable cell sizes and figure dimensions in custom layout mode
+  - Logarithmic color normalization with raw-value labels
   - Optimized color gradients
 - **Multiple Output Formats**: PNG, SVG, and PDF support
 - **Command Line Interface**: Easy parameter configuration
@@ -23,6 +28,53 @@ pip install numpy matplotlib seaborn
 
 ## Usage
 
+### Normal mode structured artifact
+
+Generate the standard Normal-mode chart set from one window artifact:
+
+```bash
+PYTHONPATH=src python3 tools/deepxtrace_heatmap.py \
+    normal_window_ep16_000001.npz \
+    --all \
+    --output-dir heatmaps
+```
+
+This writes four files whose names begin with the input artifact name:
+
+- one three-panel Notify `duration` heatmap;
+- Dispatch final `cost_per_sample`;
+- Dispatch RDMA receive `cost_per_sample`;
+- Combine logical receive `cost_per_sample`.
+
+Use `--notify_metric lateness` to replace the Notify metric. Use
+`--metric cost_sum`, `sample_count`, or `token_count` to replace the
+Completion metric for all three Completion heatmaps.
+
+Generate only one Normal-mode heatmap:
+
+```bash
+PYTHONPATH=src python3 tools/deepxtrace_heatmap.py \
+    normal_window_ep16_000001.npz \
+    --probe dispatch_rdma_recv \
+    --metric cost_per_sample \
+    --output dispatch_rdma_recv.png
+```
+
+### Layout presets
+
+`--layout default` is the stable compatibility preset and is selected when
+`--layout` is omitted. It does not change how data is sampled or aggregated.
+It fixes:
+
+- matrix heatmaps at base size `15×5`, `cell_ratio=1.5`, `dpi=100`;
+- Notify heatmaps at base size `15×8`, `cell_ratio=1.4`, `dpi=100`.
+
+`--layout custom` only changes rendering geometry. It enables `--figsize`,
+`--cell_ratio`, and `--dpi`; it does not change the metric, color scale, or
+diagnosis semantics.
+
+### LL / legacy text log
+
 ### Basic Command
 ```bash
 python deepxtrace_heatmap.py diagnose_dispatch.log
@@ -31,6 +83,7 @@ python deepxtrace_heatmap.py diagnose_dispatch.log
 ### Advanced Options
 ```bash
 python deepxtrace_heatmap.py diagnose_dispatch.log \
+    --layout custom \
     --title "DeepXTrace Heatmap" \
     --format png \
     --dpi 100 \
@@ -43,10 +96,17 @@ python deepxtrace_heatmap.py diagnose_dispatch.log \
 |--------|-------------|---------|
 | `input_file` | Path to log file containing matrix data | (required) |
 | `--title` | Chart title | "DeepXTrace Heatmap" |
-| `--figsize` | Base figure dimensions (width height) | 15 5 |
-| `--dpi` | Output resolution | 100 |
+| `--layout` | Stable `default` layout or `custom` | default |
+| `--figsize` | Custom figure dimensions; requires custom layout | layout default |
+| `--dpi` | Custom output resolution; requires custom layout | 100 |
 | `--format` | Output format (png/svg/pdf) | png |
-| `--cell_ratio` | Cell size scaling factor | 1.5 |
+| `--cell_ratio` | Custom cell scaling; requires custom layout | layout default |
+| `--probe` | One probe from a Normal `.npz` artifact | none |
+| `--metric` | Metric for one probe, or all Completion probes with `--all` | probe default |
+| `--all` | Generate one three-panel Notify and three Completion heatmaps | false |
+| `--output-dir` | Batch output directory; requires `--all` | none |
+| `--notify_metric` | Notify metric for Normal `--all` | duration |
+| `--output` | Output path for a single heatmap | derived |
 
 ## Input Format Requirements
 
