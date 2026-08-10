@@ -18,6 +18,8 @@
 
 
 import unittest
+from unittest.mock import MagicMock, patch
+
 import numpy as np
 
 from deepxtrace import diagnose as ds
@@ -164,6 +166,25 @@ class TestDiagnose(unittest.TestCase):
                                              3.2102414457222475]],
                           'abnormal_rows': [],
                              'abnormal_points': []})
+
+    def test_process_subgroup_members_and_cpu_group(self):
+        group = MagicMock()
+        group.size.return_value = 3
+        with patch.object(
+                ds.dist, "get_global_rank", side_effect=[8, 10, 12]):
+            self.assertEqual(
+                ds._resolve_group_global_ranks(group), (8, 10, 12))
+        with patch.object(ds.dist, "get_global_rank", new=None), \
+                patch.object(
+                    ds.dist, "get_process_group_ranks",
+                    return_value=[8, 10, 12]):
+            self.assertEqual(
+                ds._resolve_group_global_ranks(group), (8, 10, 12))
+        with patch.object(ds.dist, "new_group") as new_group:
+            ds._create_cpu_group((8, 10, 12))
+        new_group.assert_called_once_with(
+            ranks=[8, 10, 12], backend="gloo",
+            use_local_synchronization=True)
 
 
 if __name__ == '__main__':

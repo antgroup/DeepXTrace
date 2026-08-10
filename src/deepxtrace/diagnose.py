@@ -36,6 +36,38 @@ from typing import Optional, Tuple, List, Dict, Any
 from logging.handlers import TimedRotatingFileHandler
 
 
+def _resolve_group_global_ranks(
+        group: dist.ProcessGroup) -> Tuple[int, ...]:
+    """Return global ranks ordered by their rank within ``group``."""
+    get_global_rank = getattr(dist, "get_global_rank", None)
+    if callable(get_global_rank):
+        ranks = tuple(
+            int(get_global_rank(group, group_rank))
+            for group_rank in range(group.size()))
+    else:
+        get_process_group_ranks = getattr(
+            dist, "get_process_group_ranks", None)
+        if not callable(get_process_group_ranks):
+            raise RuntimeError(
+                "this PyTorch version cannot resolve EP process-group "
+                "members to global ranks")
+        ranks = tuple(
+            int(rank) for rank in get_process_group_ranks(group))
+
+    if len(ranks) != group.size() or len(set(ranks)) != len(ranks):
+        raise RuntimeError(
+            f"invalid EP process-group global rank mapping: {ranks}")
+    return ranks
+
+
+def _create_cpu_group(global_ranks: Tuple[int, ...]) -> dist.ProcessGroup:
+    """Create the matching Gloo group without synchronizing non-members."""
+    return dist.new_group(
+        ranks=list(global_ranks),
+        backend='gloo',
+        use_local_synchronization=True)
+
+
 class Diagnose:
     """
     Distributed large-scale EP is gradually becoming the main deployment strategy for MOE models. However, as the
@@ -88,7 +120,9 @@ class Diagnose:
 
     Attributes:
         group: the communication group(i.e., the EP communication group).
-        rank: the global rank number.
+        rank: the rank number relative to the EP communication group.
+        group_global_ranks: global ranks ordered by their EP group rank.
+        root_global_rank: global rank of EP group rank 0.
         group_size: the number of ranks in the group.
         interval: diagnose interval.
         enable_ll_diagnose: enable low latency mode diagnose.
@@ -169,6 +203,8 @@ class Diagnose:
         self.group = group
         self.rank = group.rank()
         self.group_size = group.size()
+        self.group_global_ranks = _resolve_group_global_ranks(group)
+        self.root_global_rank = self.group_global_ranks[0]
         self.enable_ll_diagnose = enable_ll_diagnose and enable_diagnose
         self.enable_normal_diagnose = enable_normal_diagnose and enable_diagnose
         self.enable_async = enable_async
@@ -207,7 +243,8 @@ class Diagnose:
             else:
                 ubytes = torch.empty(16, dtype=torch.uint8, device='cuda')
             # Initialize the instance id
-            dist.broadcast(ubytes, src=0, group=group)
+            dist.broadcast(
+                ubytes, src=self.root_global_rank, group=group)
             self.instance_id = uuid.UUID(bytes=ubytes.cpu().numpy().tobytes())
             # Initialize the stats tensor
             stats_list = [
@@ -215,8 +252,7 @@ class Diagnose:
                 self.ll_combine_wait_recv_cost_stats]
             # Using gloo to avoid affecting GPU communication when enable_async
             # mode
-            self.cpu_group = dist.new_group(ranks=list(
-                range(self.group_size)), backend='gloo')
+            self.cpu_group = _create_cpu_group(self.group_global_ranks)
             stack_tensor = torch.stack(stats_list, dim=0)
             target_device = "cpu" if enable_async else stack_tensor.device
             self.gather_tensor = [
@@ -439,7 +475,7 @@ class Diagnose:
             stats_tensor,
             gather_list=self.gather_tensor,
             group=group,
-            dst=0)
+            dst=self.root_global_rank)
         # The numpy is not permitted when stream is capturing
         if self.rank == 0 and (not torch.cuda.is_current_stream_capturing()):
             if self.gather_tensor[0].is_cuda:
