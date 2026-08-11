@@ -108,10 +108,15 @@ def _resolve_group_global_ranks(
 
 def _create_cpu_group(global_ranks: Tuple[int, ...]) -> dist.ProcessGroup:
     """Create the matching Gloo group without synchronizing non-members."""
-    return dist.new_group(
-        ranks=list(global_ranks),
-        backend='gloo',
-        use_local_synchronization=True)
+    try:
+        return dist.new_group(
+            ranks=list(global_ranks),
+            backend='gloo',
+            use_local_synchronization=True)
+    except TypeError as error:
+        raise RuntimeError(
+            "asynchronous subgroup diagnosis requires a PyTorch version "
+            "whose dist.new_group supports use_local_synchronization") from error
 
 
 def _resolve_normal_node_ids(

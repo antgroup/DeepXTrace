@@ -195,6 +195,12 @@ class TestDiagnose(unittest.TestCase):
         new_group.assert_called_once_with(
             ranks=[8, 10, 12], backend="gloo",
             use_local_synchronization=True)
+        with patch.object(
+                ds.dist, "new_group", side_effect=TypeError("unsupported")):
+            with self.assertRaisesRegex(
+                    RuntimeError, "use_local_synchronization") as raised:
+                ds._create_cpu_group((8, 10, 12))
+        self.assertIsInstance(raised.exception.__cause__, TypeError)
 
     def test_subgroup_gathers_use_global_root_and_mode_group(self):
         for enable_async in (False, True):
