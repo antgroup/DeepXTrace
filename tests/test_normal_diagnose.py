@@ -115,6 +115,14 @@ class TestNormalDiagnoser(unittest.TestCase):
                     [item["rank"] for item in result["late_ranks"]],
                     expected_ranks)
 
+    def test_notify_rejects_zero_reference(self):
+        result = self.diagnoser.diagnose_notify(
+            "notify_dispatch", np.zeros(8), np.ones(8))
+        self.assertEqual(result["status"], "insufficient_data")
+        self.assertEqual(result["late_ranks"], [])
+        self.assertTrue(np.isfinite(
+            result["metrics"]["duration_ratio"]).all())
+
     def test_dense_completion_localizes_axes_and_points(self):
         base = np.full((8, 8), 100.0)
         cases = (

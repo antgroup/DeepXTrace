@@ -75,13 +75,9 @@ def parse_matrix_data(log_data):
 def calculate_auto_scale_max(matrix):
     """Choose a readable scale maximum from the observed data."""
     finite_values = matrix[np.isfinite(matrix)]
-    if finite_values.size == 0:
-        raise SystemExit("Error: Heatmap data contains no finite values.")
-
-    observed_max = float(finite_values.max())
+    observed_max = float(finite_values.max()) if finite_values.size else 0.0
     if observed_max <= 0:
-        raise SystemExit(
-            "Error: Heatmap data must contain at least one positive value.")
+        return 1.0
 
     # Leave room above the largest sample so normal variation is not forced
     # across the entire colormap, then round to a readable tick boundary.
@@ -96,8 +92,7 @@ def calculate_nonzero_scale_min(matrix):
     """Use the smallest finite positive value as the matrix scale minimum."""
     positive_values = matrix[np.isfinite(matrix) & (matrix > 0)]
     if positive_values.size == 0:
-        raise SystemExit(
-            "Error: Heatmap data must contain at least one positive value.")
+        return 0.1
     return float(positive_values.min())
 
 

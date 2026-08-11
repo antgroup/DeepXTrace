@@ -97,6 +97,12 @@ class TestNormalTools(unittest.TestCase):
         self.assertEqual(completion_metric.unit, "cycles/sample")
         self.assertEqual(completion_metric.metadata["window_index"], 3)
 
+    def test_empty_heatmap_scales_use_renderable_defaults(self):
+        tool = _load_heatmap_tool()
+        for matrix in (np.zeros((2, 2)), np.full((2, 2), np.nan)):
+            self.assertEqual(tool.calculate_auto_scale_max(matrix), 1.0)
+            self.assertEqual(tool.calculate_nonzero_scale_min(matrix), 0.1)
+
     def test_heatmap_renders_selected_probe(self):
         tool = _load_heatmap_tool()
         matrix = np.array([[100.0, 200.0], [300.0, 400.0]])

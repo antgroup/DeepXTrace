@@ -728,17 +728,18 @@ class NormalDiagnoser:
 
         if valid_values.size:
             reference = float(np.median(valid_values))
-            ratios[metrics.valid] = valid_values / reference
-            for rank in np.flatnonzero(metrics.valid):
-                if ratios[rank] <= self._config.notify_duration_ratio:
-                    late_ranks.append({
-                        "rank": int(rank),
-                        "duration_ns": float(metrics.duration[rank]),
-                        "duration_ratio": float(ratios[rank]),
-                    })
+            if reference > 0:
+                ratios[metrics.valid] = valid_values / reference
+                for rank in np.flatnonzero(metrics.valid):
+                    if ratios[rank] <= self._config.notify_duration_ratio:
+                        late_ranks.append({
+                            "rank": int(rank),
+                            "duration_ns": float(metrics.duration[rank]),
+                            "duration_ratio": float(ratios[rank]),
+                        })
 
         status = (
-            "insufficient_data" if valid_values.size < 2
+            "insufficient_data" if valid_values.size < 2 or reference <= 0
             else "anomaly" if late_ranks else "ok")
         return {
             "kind": "notify",
