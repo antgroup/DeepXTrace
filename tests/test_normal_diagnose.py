@@ -17,6 +17,7 @@
 # under the License.
 
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -84,6 +85,42 @@ class TestNormalDiagnoser(unittest.TestCase):
             point_slowdown_ratio=2.0,
         )
         self.diagnoser = NormalDiagnoser(self.config)
+
+    def test_config_reads_global_history_policy_from_env(self):
+        with patch.dict("os.environ", {
+                "DEEPEP_DIAGNOSE_NORMAL_HISTORY_MIN_WINDOWS": "4",
+                "DEEPEP_DIAGNOSE_NORMAL_HISTORY_WINDOWS": "24",
+                "DEEPEP_DIAGNOSE_NORMAL_GLOBAL_SLOWDOWN_RATIO": "1.5",
+        }):
+            config = NormalDiagnoseConfig.from_env()
+
+        self.assertEqual(config.history_min_windows, 4)
+        self.assertEqual(config.history_windows, 24)
+        self.assertEqual(config.global_slowdown_ratio, 1.5)
+
+    def test_configurable_global_history_policy_is_applied(self):
+        config = NormalDiagnoseConfig(
+            history_min_windows=1,
+            history_windows=1,
+            global_slowdown_ratio=1.5,
+        )
+
+        rolling = NormalDiagnoser(config)
+        self._diagnose_completion(
+            "dispatch_final", np.full((4, 4), 100.0), diagnoser=rolling)
+        self._diagnose_completion(
+            "dispatch_final", np.full((4, 4), 140.0), diagnoser=rolling)
+        result = self._diagnose_completion(
+            "dispatch_final", np.full((4, 4), 200.0), diagnoser=rolling)
+        self.assertIsNone(result["anomalies"]["global"])
+
+        threshold = NormalDiagnoser(config)
+        self._diagnose_completion(
+            "dispatch_final", np.full((4, 4), 100.0), diagnoser=threshold)
+        result = self._diagnose_completion(
+            "dispatch_final", np.full((4, 4), 160.0), diagnoser=threshold)
+        self.assertAlmostEqual(
+            result["anomalies"]["global"]["slowdown_ratio"], 1.6)
 
     def _diagnose_completion(
             self,

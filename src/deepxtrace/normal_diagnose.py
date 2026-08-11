@@ -33,9 +33,6 @@ from typing import Any, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 
 
-_BASELINE_WARMUP = 3
-_BASELINE_HORIZON = 16
-_GLOBAL_SLOWDOWN_RATIO = 1.3
 _ROBUST_Z = 3.5
 _MIN_DENSE_AXIS_SAMPLES = 3
 _MIN_GATEWAY_AXIS_SAMPLES = 2
@@ -60,13 +57,22 @@ class NormalDiagnoseConfig:
     notify_duration_ratio: float = 0.25
     axis_slowdown_ratio: float = 1.25
     point_slowdown_ratio: float = 2.0
+    history_min_windows: int = 3
+    history_windows: int = 16
+    global_slowdown_ratio: float = 1.3
 
     def __post_init__(self) -> None:
         if not 0 < self.notify_duration_ratio < 1:
             raise ValueError("notify_duration_ratio must be in (0, 1)")
         if (self.axis_slowdown_ratio <= 1 or
-                self.point_slowdown_ratio <= 1):
+                self.point_slowdown_ratio <= 1 or
+                self.global_slowdown_ratio <= 1):
             raise ValueError("slowdown ratios must be greater than one")
+        if self.history_min_windows < 1:
+            raise ValueError("history_min_windows must be positive")
+        if self.history_windows < self.history_min_windows:
+            raise ValueError(
+                "history_windows must be at least history_min_windows")
 
     @classmethod
     def from_env(cls) -> "NormalDiagnoseConfig":
@@ -75,6 +81,9 @@ class NormalDiagnoseConfig:
         def number(name: str, default: float) -> float:
             return float(os.getenv(name, str(default)))
 
+        def integer(name: str, default: int) -> int:
+            return int(os.getenv(name, str(default)))
+
         return cls(
             notify_duration_ratio=number(
                 "DEEPEP_DIAGNOSE_NOTIFY_DURATION_RATIO", 0.25),
@@ -82,6 +91,12 @@ class NormalDiagnoseConfig:
                 "DEEPEP_DIAGNOSE_NORMAL_AXIS_SLOWDOWN_RATIO", 1.25),
             point_slowdown_ratio=number(
                 "DEEPEP_DIAGNOSE_NORMAL_POINT_SLOWDOWN_RATIO", 2.0),
+            history_min_windows=integer(
+                "DEEPEP_DIAGNOSE_NORMAL_HISTORY_MIN_WINDOWS", 3),
+            history_windows=integer(
+                "DEEPEP_DIAGNOSE_NORMAL_HISTORY_WINDOWS", 16),
+            global_slowdown_ratio=number(
+                "DEEPEP_DIAGNOSE_NORMAL_GLOBAL_SLOWDOWN_RATIO", 1.3),
         )
 
 
@@ -258,7 +273,8 @@ class _MatrixDiagnoser:
         # 逐渐被吸收到基线中并被误认为正常。
         if not has_anomaly:
             self._global_history.setdefault(
-                probe, deque(maxlen=_BASELINE_HORIZON)).append(
+                probe,
+                deque(maxlen=self._config.history_windows)).append(
                     global_latency)
         return {
             "kind": kind,
@@ -358,11 +374,11 @@ class _MatrixDiagnoser:
     ) -> Optional[Dict[str, float]]:
         """Compare one topology-aggregated scalar with its short history."""
         history = self._global_history.setdefault(
-            probe, deque(maxlen=_BASELINE_HORIZON))
-        if len(history) >= _BASELINE_WARMUP:
+            probe, deque(maxlen=self._config.history_windows))
+        if len(history) >= self._config.history_min_windows:
             baseline = float(np.median(history))
             ratio = current / baseline
-            if ratio >= _GLOBAL_SLOWDOWN_RATIO:
+            if ratio >= self._config.global_slowdown_ratio:
                 return {"slowdown_ratio": float(ratio)}
         return None
 

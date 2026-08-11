@@ -21,6 +21,7 @@ import threading
 import time
 import uuid
 import os
+from dataclasses import dataclass
 import torch
 # better to add following code after import torch
 try:
@@ -41,27 +42,33 @@ from .normal_artifact import (
 from .normal_diagnose import NormalDiagnoseConfig, NormalDiagnoser
 
 
-NORMAL_STATS_SCHEMA = (
-    # Notify probes: cumulative duration and cumulative count. Per-launch
-    # timer state is an internal DeepEP kernel scratch and is not exported.
-    "normal_notify_dispatch_full_kernel_duration_ns_stats",
-    "normal_notify_dispatch_full_kernel_count_stats",
-    "normal_cached_notify_dispatch_full_kernel_duration_ns_stats",
-    "normal_cached_notify_dispatch_full_kernel_count_stats",
-    "normal_cached_notify_combine_full_kernel_duration_ns_stats",
-    "normal_cached_notify_combine_full_kernel_count_stats",
-    # Dispatch probes.
-    "normal_dispatch_final_completion_cost_stats",
-    "normal_dispatch_final_completion_sample_count_stats",
-    "normal_dispatch_final_completion_token_count_stats",
-    "normal_dispatch_rdma_recv_completion_cost_stats",
-    "normal_dispatch_rdma_recv_completion_sample_count_stats",
-    "normal_dispatch_rdma_recv_completion_token_count_stats",
-    # Combine probes.
-    "normal_combine_logical_recv_completion_cost_stats",
-    "normal_combine_logical_recv_completion_sample_count_stats",
-    "normal_combine_logical_recv_completion_token_count_stats",
-)
+def _parse_bool_env(name: str, default: bool) -> bool:
+    """Parse one boolean environment variable with an explicit default."""
+    value = os.getenv(name)
+    if value is None:
+        return default
+    normalized = value.strip().lower()
+    if normalized in ("1", "true", "on", "yes"):
+        return True
+    if normalized in ("0", "false", "off", "no"):
+        return False
+    raise ValueError(
+        f"{name} must be one of 0/1, false/true, off/on, or no/yes")
+
+
+@dataclass(frozen=True)
+class DiagnoseRuntimeConfig:
+    """Process-wide controls for creating and scheduling diagnosis."""
+
+    enabled: bool = False
+    enable_async: bool = True
+
+    @classmethod
+    def from_env(cls) -> "DiagnoseRuntimeConfig":
+        return cls(
+            enabled=_parse_bool_env("DEEPEP_DIAGNOSE_ENABLE", False),
+            enable_async=_parse_bool_env("DEEPEP_DIAGNOSE_ASYNC", True),
+        )
 
 
 def _parse_log_detail_level(value: str) -> int:
@@ -208,7 +215,8 @@ class Diagnose:
         cpu_group: the communication of `gloo` group.
 
     Environment variables:
-        DEEPEP_DIAGNOSE_ENABLE: determine diagnose enable switch from environment variable. Default 1.
+        DEEPEP_DIAGNOSE_ENABLE: enable diagnosis through create_from_env. Default 0.
+        DEEPEP_DIAGNOSE_ASYNC: select create_from_env's asynchronous collection schedule. Default 1.
         DEEPEP_DIAGNOSE_INTERVAL: controls the diagnose cycle period in seconds. Default 20.
         DEEPEP_DIAGNOSE_WARMING_TIME: controls the initial async warm-up period. Normal counters accumulated before
             this boundary are excluded. Default same as 'DEEPEP_DIAGNOSE_INTERVAL'.
@@ -222,6 +230,9 @@ class Diagnose:
         DEEPEP_DIAGNOSE_EXCLUDING_ZEROS: controls whether excluding zeros in diagnose_matrix. Default 0.
         DEEPEP_DIAGNOSE_NORMAL_AXIS_SLOWDOWN_RATIO: minimum normal row/column slowdown ratio. Default 1.25.
         DEEPEP_DIAGNOSE_NORMAL_POINT_SLOWDOWN_RATIO: minimum normal point slowdown ratio. Default 2.0.
+        DEEPEP_DIAGNOSE_NORMAL_HISTORY_MIN_WINDOWS: normal history windows required before global comparison. Default 3.
+        DEEPEP_DIAGNOSE_NORMAL_HISTORY_WINDOWS: maximum normal history windows retained per probe. Default 16.
+        DEEPEP_DIAGNOSE_NORMAL_GLOBAL_SLOWDOWN_RATIO: minimum normal global slowdown ratio. Default 1.3.
         DEEPEP_DIAGNOSE_NOTIFY_DURATION_RATIO: maximum duration/peer-median ratio for a late Notify rank. Default 0.25.
         DEEPEP_DIAGNOSE_NORMAL_EXPORT: export structured normal-window artifacts. Default 0.
         DEEPEP_DIAGNOSE_NORMAL_EXPORT_PATH: artifact output directory. Default log path or ".".
@@ -229,6 +240,39 @@ class Diagnose:
         DEEPEP_DIAGNOSE_NORMAL_EXPORT_KEEP: artifacts retained per diagnose instance. Default 10.
 
     """
+
+    @classmethod
+    def create_from_env(
+            cls,
+            group: dist.ProcessGroup,
+            interval: int = 20,
+            enable_ll_diagnose: bool = True,
+            enable_normal_diagnose: bool = False,
+            snapshot_stream: Optional[torch.cuda.Stream] = None
+    ) -> Optional["Diagnose"]:
+        """Create a consistently configured instance for an EP group.
+
+        Every EP rank must call this factory. It returns ``None`` when
+        diagnosis is disabled and rejects rank-local enable/schedule settings
+        before any diagnostic collective or background thread is created.
+        """
+        config = DiagnoseRuntimeConfig.from_env()
+        local_config = (config.enabled, config.enable_async)
+        group_configs = [None] * group.size()
+        dist.all_gather_object(group_configs, local_config, group)
+        if any(item != local_config for item in group_configs):
+            raise RuntimeError(
+                "All EP ranks must use the same DEEPEP_DIAGNOSE_ENABLE and "
+                f"DEEPEP_DIAGNOSE_ASYNC settings, but found {group_configs!r}")
+        if not config.enabled:
+            return None
+        return cls(
+            group=group,
+            interval=interval,
+            enable_ll_diagnose=enable_ll_diagnose,
+            enable_normal_diagnose=enable_normal_diagnose,
+            enable_async=config.enable_async,
+            snapshot_stream=snapshot_stream)
 
     def __init__(
             self,
@@ -252,15 +296,14 @@ class Diagnose:
                 If `None`, async collection falls back to a best-effort direct
                 D2H copy on a private stream.
 
+        Notes:
+            Use :meth:`create_from_env` when diagnosis enablement and
+            collection mode should be controlled by the process environment.
+
         """
 
         # Check parameters
         assert group.size() != 0 and interval > 0, 'invalid parameter for diagnose'
-
-        # Determine diagnose enable switch from environment variable
-        enable_diagnose = os.getenv(
-            "DEEPEP_DIAGNOSE_ENABLE", "1").lower() not in (
-            "0", "false", "off")
 
         # Level 1 emits every probe detail together with full normal-mode
         # vectors and raw completion matrices.
@@ -286,8 +329,8 @@ class Diagnose:
         self.group_size = group.size()
         self.group_global_ranks = _resolve_group_global_ranks(group)
         self.root_global_rank = self.group_global_ranks[0]
-        self.enable_ll_diagnose = enable_ll_diagnose and enable_diagnose
-        self.enable_normal_diagnose = enable_normal_diagnose and enable_diagnose
+        self.enable_ll_diagnose = enable_ll_diagnose
+        self.enable_normal_diagnose = enable_normal_diagnose
         self.enable_async = enable_async
         self.snapshot_stream = snapshot_stream
         # Controls the diagnose cycle period in seconds. Default: 20
@@ -419,25 +462,46 @@ class Diagnose:
             self.ll_dispatch_wait_recv_cost_stats if self.enable_ll_diagnose else None,
             self.ll_combine_wait_recv_cost_stats if self.enable_ll_diagnose else None)
 
-    def get_stats_normal_stats_tensor(
-            self) -> Tuple[torch.Tensor, ...]:
-        """
-        Get normal-mode completion and full-kernel timing statistics used to
-        detect and localize slow anomalies.
+    def get_normal_dispatch_stats_tensor(
+            self) -> Optional[Tuple[torch.Tensor, ...]]:
+        """Return the opaque tensor bundle consumed by normal dispatch.
 
-        The active dispatch and combine completion tensors are local source
-        vectors. Gathering vector `v` from destination rank `d` reconstructs
-        the global matrix as `matrix[src, d] = v[src]`.
-        All counter tensors are cumulative views of one contiguous allocation;
-        producers must not reset them while this Diagnose instance is active.
-
-        Returns:
-            A 15-item tuple ordered exactly as ``NORMAL_STATS_SCHEMA``:
-            notify probes first, then dispatch probes, then combine probes.
+        The bundle contains both cached and non-cached Notify counters,
+        followed by final and RDMA receive completion counters. Callers should
+        pass it directly as DeepEP's ``normal_dispatch_stats`` argument.
         """
         if not self.enable_normal_diagnose:
-            return (None,) * len(NORMAL_STATS_SCHEMA)
-        return tuple(getattr(self, name) for name in NORMAL_STATS_SCHEMA)
+            return None
+        return (
+            self.normal_notify_dispatch_full_kernel_duration_ns_stats,
+            self.normal_notify_dispatch_full_kernel_count_stats,
+            self.normal_cached_notify_dispatch_full_kernel_duration_ns_stats,
+            self.normal_cached_notify_dispatch_full_kernel_count_stats,
+            self.normal_dispatch_final_completion_cost_stats,
+            self.normal_dispatch_final_completion_sample_count_stats,
+            self.normal_dispatch_final_completion_token_count_stats,
+            self.normal_dispatch_rdma_recv_completion_cost_stats,
+            self.normal_dispatch_rdma_recv_completion_sample_count_stats,
+            self.normal_dispatch_rdma_recv_completion_token_count_stats,
+        )
+
+    def get_normal_combine_stats_tensor(
+            self) -> Optional[Tuple[torch.Tensor, ...]]:
+        """Return the opaque tensor bundle consumed by normal combine.
+
+        The bundle contains cached Notify counters followed by logical receive
+        completion counters. Callers should pass it directly as DeepEP's
+        ``normal_combine_stats`` argument.
+        """
+        if not self.enable_normal_diagnose:
+            return None
+        return (
+            self.normal_cached_notify_combine_full_kernel_duration_ns_stats,
+            self.normal_cached_notify_combine_full_kernel_count_stats,
+            self.normal_combine_logical_recv_completion_cost_stats,
+            self.normal_combine_logical_recv_completion_sample_count_stats,
+            self.normal_combine_logical_recv_completion_token_count_stats,
+        )
 
     def get_instance_id(self):
         """
@@ -1108,7 +1172,10 @@ class Diagnose:
                 as Notify, Dispatch, Combine, and evidence correlation. Other
                 ranks return an empty list after contributing their counters.
         """
-        assert self.enable_async is False, "diagnose_normal_sync() can only be called when 'self.enable_async' is False."
+        if self.enable_async:
+            raise RuntimeError(
+                "diagnose_normal_sync() requires "
+                "DEEPEP_DIAGNOSE_ASYNC=0")
         if not self.enable_normal_diagnose:
             return None
 
@@ -1119,6 +1186,18 @@ class Diagnose:
             return None
 
         return self._collect_normal_window_internal()
+
+    def start(self):
+        """Start collection when the configured schedule is asynchronous."""
+        if not self.enable_async:
+            return None
+        return self.start_async_diagnose()
+
+    def stop(self):
+        """Stop collection without exposing schedule details to the caller."""
+        if not self.enable_async:
+            return None
+        return self.stop_async_diagnose()
 
     def start_async_diagnose(self):
         """
