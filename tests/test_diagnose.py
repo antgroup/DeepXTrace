@@ -1,3 +1,4 @@
+
 #
 # Licensed to the Apache Software Foundation (ASF) under one
 # or more contributor license agreements.  See the NOTICE file
@@ -18,9 +19,20 @@
 
 
 import unittest
+from contextlib import nullcontext
+from unittest.mock import MagicMock, call, patch
+
 import numpy as np
+import torch
 
 from deepxtrace import diagnose as ds
+
+
+def _make_diagnose(**attributes):
+    diagnose = ds.Diagnose.__new__(ds.Diagnose)
+    for name, value in attributes.items():
+        setattr(diagnose, name, value)
+    return diagnose
 
 
 class TestDiagnose(unittest.TestCase):
@@ -165,6 +177,262 @@ class TestDiagnose(unittest.TestCase):
                           'abnormal_rows': [],
                              'abnormal_points': []})
 
+    def test_process_subgroup_members_and_cpu_group(self):
+        group = MagicMock()
+        group.size.return_value = 3
+        with patch.object(
+                ds.dist, "get_global_rank", side_effect=[8, 10, 12]):
+            self.assertEqual(
+                ds._resolve_group_global_ranks(group), (8, 10, 12))
+        with patch.object(ds.dist, "get_global_rank", new=None), \
+                patch.object(
+                    ds.dist, "get_process_group_ranks",
+                    return_value=[8, 10, 12]):
+            self.assertEqual(
+                ds._resolve_group_global_ranks(group), (8, 10, 12))
+        with patch.object(ds.dist, "new_group") as new_group:
+            ds._create_cpu_group((8, 10, 12))
+        new_group.assert_called_once_with(
+            ranks=[8, 10, 12], backend="gloo",
+            use_local_synchronization=True)
+        with patch.object(
+                ds.dist, "new_group", side_effect=TypeError("unsupported")):
+            with self.assertRaisesRegex(
+                    RuntimeError, "use_local_synchronization") as raised:
+                ds._create_cpu_group((8, 10, 12))
+        self.assertIsInstance(raised.exception.__cause__, TypeError)
+
+    def test_runtime_config_and_factory_are_environment_driven(self):
+        group = MagicMock()
+        group.size.return_value = 2
+
+        def gather_same(outputs, value, process_group):
+            self.assertIs(process_group, group)
+            outputs[:] = [value, value]
+
+        with patch.dict(ds.os.environ, {}, clear=True), \
+                patch.object(ds.dist, "all_gather_object",
+                             side_effect=gather_same):
+            config = ds.DiagnoseRuntimeConfig.from_env()
+            diagnose = ds.Diagnose.create_from_env(group)
+        self.assertFalse(config.enabled)
+        self.assertTrue(config.enable_async)
+        self.assertIsNone(diagnose)
+
+        with patch.dict(
+                ds.os.environ,
+                {
+                    "DEEPEP_DIAGNOSE_ENABLE": "yes",
+                    "DEEPEP_DIAGNOSE_ASYNC": "off",
+                },
+                clear=True), \
+                patch.object(ds.dist, "all_gather_object",
+                             side_effect=gather_same), \
+                patch.object(ds.Diagnose, "__init__",
+                             return_value=None) as initialize:
+            diagnose = ds.Diagnose.create_from_env(
+                group,
+                enable_ll_diagnose=False,
+                enable_normal_diagnose=True,
+                snapshot_stream="writer-stream")
+        self.assertIsInstance(diagnose, ds.Diagnose)
+        initialize.assert_called_once_with(
+            group=group,
+            interval=20,
+            enable_ll_diagnose=False,
+            enable_normal_diagnose=True,
+            enable_async=False,
+            snapshot_stream="writer-stream")
+
+        with patch.dict(
+                ds.os.environ,
+                {"DEEPEP_DIAGNOSE_ENABLE": "invalid"},
+                clear=True):
+            with self.assertRaisesRegex(ValueError,
+                                        "DEEPEP_DIAGNOSE_ENABLE"):
+                ds.DiagnoseRuntimeConfig.from_env()
+
+    def test_factory_rejects_rank_local_runtime_modes(self):
+        group = MagicMock()
+        group.size.return_value = 2
+
+        def gather_mismatch(outputs, value, process_group):
+            outputs[:] = [value, (value[0], not value[1])]
+
+        with patch.dict(
+                ds.os.environ,
+                {
+                    "DEEPEP_DIAGNOSE_ENABLE": "1",
+                    "DEEPEP_DIAGNOSE_ASYNC": "1",
+                },
+                clear=True), \
+                patch.object(ds.dist, "all_gather_object",
+                             side_effect=gather_mismatch), \
+                self.assertRaisesRegex(RuntimeError,
+                                       "DEEPEP_DIAGNOSE_ASYNC"):
+            ds.Diagnose.create_from_env(group)
+
+    def test_normal_probe_bundles_match_deepep_calls(self):
+        diagnose = _make_diagnose(enable_normal_diagnose=True)
+        names = (
+            "normal_notify_dispatch_full_kernel_duration_ns_stats",
+            "normal_notify_dispatch_full_kernel_count_stats",
+            "normal_cached_notify_dispatch_full_kernel_duration_ns_stats",
+            "normal_cached_notify_dispatch_full_kernel_count_stats",
+            "normal_dispatch_final_completion_cost_stats",
+            "normal_dispatch_final_completion_sample_count_stats",
+            "normal_dispatch_final_completion_token_count_stats",
+            "normal_dispatch_rdma_recv_completion_cost_stats",
+            "normal_dispatch_rdma_recv_completion_sample_count_stats",
+            "normal_dispatch_rdma_recv_completion_token_count_stats",
+            "normal_cached_notify_combine_full_kernel_duration_ns_stats",
+            "normal_cached_notify_combine_full_kernel_count_stats",
+            "normal_combine_logical_recv_completion_cost_stats",
+            "normal_combine_logical_recv_completion_sample_count_stats",
+            "normal_combine_logical_recv_completion_token_count_stats",
+        )
+        values = {name: object() for name in names}
+        for name, value in values.items():
+            setattr(diagnose, name, value)
+
+        self.assertEqual(
+            diagnose.get_normal_dispatch_stats_tensor(),
+            tuple(values[name] for name in names[:10]))
+        self.assertEqual(
+            diagnose.get_normal_combine_stats_tensor(),
+            tuple(values[name] for name in names[10:]))
+
+        diagnose.enable_normal_diagnose = False
+        self.assertIsNone(diagnose.get_normal_dispatch_stats_tensor())
+        self.assertIsNone(diagnose.get_normal_combine_stats_tensor())
+
+    def test_unified_start_and_stop_hide_the_schedule(self):
+        diagnose = _make_diagnose(enable_async=False)
+        diagnose.start_async_diagnose = MagicMock()
+        diagnose.stop_async_diagnose = MagicMock()
+        self.assertIsNone(diagnose.start())
+        self.assertIsNone(diagnose.stop())
+        diagnose.start_async_diagnose.assert_not_called()
+        diagnose.stop_async_diagnose.assert_not_called()
+
+        diagnose.enable_async = True
+        diagnose.start_async_diagnose.return_value = "thread"
+        self.assertEqual(diagnose.start(), "thread")
+        diagnose.stop()
+        diagnose.start_async_diagnose.assert_called_once_with()
+        diagnose.stop_async_diagnose.assert_called_once_with()
+        with self.assertRaisesRegex(RuntimeError,
+                                    "DEEPEP_DIAGNOSE_ASYNC=0"):
+            diagnose.diagnose_normal_sync()
+
+    def test_subgroup_gathers_use_global_root_and_mode_group(self):
+        for enable_async in (False, True):
+            with self.subTest(enable_async=enable_async):
+                diagnose = _make_diagnose(
+                    rank=0,
+                    group_size=2,
+                    root_global_rank=8,
+                    enable_async=enable_async,
+                    group=object(),
+                    cpu_group=object(),
+                    _snapshot_normal_cumulative_stats_internal=MagicMock(
+                        return_value=torch.tensor([1, 2], dtype=torch.int64)),
+                    _diagnose_gathered_stats_internal=MagicMock(
+                        return_value=[]))
+                expected_group = (
+                    diagnose.cpu_group if enable_async else diagnose.group)
+
+                def gather_local(tensor, gather_list, group, dst):
+                    self.assertEqual(dst, 8)
+                    self.assertIs(group, expected_group)
+                    for target in gather_list:
+                        target.copy_(tensor)
+
+                with patch.object(ds.dist, "gather", side_effect=gather_local), \
+                        patch.object(
+                            ds.torch.cuda, "is_current_stream_capturing",
+                            return_value=False):
+                    totals = diagnose._gather_normal_cumulative_totals_internal()
+                    diagnose._gather_diagnose_stats_internal([
+                        torch.tensor([1, 2], dtype=torch.int64),
+                        torch.tensor([3, 4], dtype=torch.int64),
+                    ])
+                np.testing.assert_array_equal(
+                    totals, np.array([[1, 2], [1, 2]], dtype=np.int64))
+
+    def test_async_period_primes_after_warmup_before_collecting(self):
+        diagnose = _make_diagnose(
+            enable_ll_diagnose=True,
+            enable_normal_diagnose=True,
+            warm_time=0,
+            interval=20,
+            stop_diagnose=MagicMock(),
+            ll_dispatch_wait_recv_cost_stats=object(),
+            ll_combine_wait_recv_cost_stats=object(),
+            _gather_diagnose_stats_internal=MagicMock(return_value=[]),
+            _reset_ll_stats=MagicMock(),
+            _prime_normal_window_internal=MagicMock(),
+            _collect_normal_window_internal=MagicMock(return_value=[]))
+        diagnose.stop_diagnose.wait.side_effect = [False, False, True]
+        diagnose.stop_diagnose.is_set.return_value = False
+
+        diagnose._diagnose_internal()
+
+        diagnose._prime_normal_window_internal.assert_called_once_with()
+        diagnose._collect_normal_window_internal.assert_called_once_with()
+        self.assertEqual(
+            diagnose._gather_diagnose_stats_internal.call_count, 2)
+
+    def test_cumulative_windows_conserve_increments_and_exclude_warmup(self):
+        warmup = np.array([[10, 20], [30, 40]], dtype=np.int64)
+        first = np.array([[16, 29], [35, 51]], dtype=np.int64)
+        second = np.array([[20, 35], [41, 60]], dtype=np.int64)
+        diagnose = _make_diagnose(
+            rank=0,
+            _normal_previous_totals=np.zeros_like(warmup),
+            _normal_window_index=0,
+            _gather_normal_cumulative_totals_internal=MagicMock(
+                side_effect=[warmup, first, second]),
+            _diagnose_normal_delta_internal=MagicMock(
+                side_effect=lambda delta: [delta.copy()]))
+
+        diagnose._prime_normal_window_internal()
+        first_result = diagnose._collect_normal_window_internal()[0]
+        second_result = diagnose._collect_normal_window_internal()[0]
+
+        np.testing.assert_array_equal(first_result, first - warmup)
+        np.testing.assert_array_equal(second_result, second - first)
+        np.testing.assert_array_equal(first_result + second_result, second - warmup)
+        self.assertEqual(diagnose._normal_window_index, 2)
+
+    def test_async_snapshot_orders_writer_staging_and_private_d2h(self):
+        calls = MagicMock()
+        diagnose = _make_diagnose(
+            enable_async=True,
+            snapshot_stream=calls.writer_stream,
+            normal_cumulative_stats=calls.live_counters,
+            _normal_snapshot_gpu=calls.gpu_staging,
+            _normal_snapshot_staged=calls.staged_event,
+            _normal_d2h_stream=calls.d2h_stream,
+            _normal_snapshot_cpu=calls.cpu_snapshot,
+            _normal_snapshot_ready=calls.ready_event)
+        with patch.object(
+                ds.torch.cuda, "stream",
+                side_effect=lambda _stream: nullcontext()), \
+                patch.object(
+                    ds.torch.cuda, "is_current_stream_capturing",
+                    return_value=False):
+            result = diagnose._snapshot_normal_cumulative_stats_internal()
+
+        self.assertIs(result, calls.cpu_snapshot)
+        self.assertEqual(calls.mock_calls, [
+            call.gpu_staging.copy_(calls.live_counters, non_blocking=True),
+            call.staged_event.record(calls.writer_stream),
+            call.d2h_stream.wait_event(calls.staged_event),
+            call.cpu_snapshot.copy_(calls.gpu_staging, non_blocking=True),
+            call.ready_event.record(calls.d2h_stream),
+            call.ready_event.synchronize(),
+        ])
 
 if __name__ == '__main__':
     unittest.main()

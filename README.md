@@ -93,7 +93,7 @@ def diagnose_deepep_sync_mode(hidden_states: torch.Tensor, topk_idx: torch.Tenso
 def diagnose_deepep_async_mode(hidden_states: torch.Tensor, topk_idx: torch.Tensor, num_max_dispatch_tokens_per_rank: int, num_experts: int, group: dist.ProcessGroup):
         global _diagnose
         # Note: In asynchronous mode, the diagnostic results will be periodically output in the
-        #       background diagnostic thread of rank0. 
+        #       background diagnostic thread of rank0.
         # Get the diagnose object.
         _diagnose = get_diagnose(group = group, enable_async = True)
 
@@ -107,3 +107,107 @@ def diagnose_deepep_async_mode(hidden_states: torch.Tensor, topk_idx: torch.Tens
         _buffer.low_latency_combine(hidden_states, topk_idx, topk_weights, handle, use_logfmt=use_logfmt,
                                     combine_wait_recv_cost_stats=combine_wait_recv_cost_stats)
 ```
+
+### Example use in DeepEP Normal mode
+
+Normal mode collects Notify, Dispatch Completion, and Combine Completion
+metrics. Initialize `Diagnose` with the EP process group and the DeepEP
+communication stream, then pass the returned probe tensor bundles to the
+corresponding Normal Dispatch and Combine calls.
+
+Diagnosis is disabled by default. All ranks in the EP group must use the same
+configuration:
+
+```shell
+export DEEPEP_DIAGNOSE_ENABLE=1
+# 1: periodic asynchronous collection; 0: caller-driven synchronous collection.
+export DEEPEP_DIAGNOSE_ASYNC=1
+```
+
+```python
+import deep_ep
+from deepxtrace import diagnose as ds
+
+buffer = deep_ep.Buffer(group, num_nvl_bytes, num_rdma_bytes)
+diagnose = ds.Diagnose.create_from_env(
+    group=group,
+    enable_ll_diagnose=False,
+    enable_normal_diagnose=True,
+    snapshot_stream=buffer.get_comm_stream(),
+)
+
+dispatch_stats = None
+combine_stats = None
+if diagnose is not None:
+    dispatch_stats = diagnose.get_normal_dispatch_stats_tensor()
+    combine_stats = diagnose.get_normal_combine_stats_tensor()
+    diagnose.start()
+
+# Pass the bundles on every corresponding communication call.
+recv_x, recv_topk_idx, recv_topk_weights, recv_counts, handle, event = \
+    buffer.dispatch(..., normal_dispatch_stats=dispatch_stats)
+combined_x, combined_weights, event = \
+    buffer.combine(..., normal_combine_stats=combine_stats)
+
+if diagnose is not None and not diagnose.enable_async:
+    # All EP ranks must call this at the same logical step.
+    diagnose.diagnose_normal_sync()
+
+# Stop DeepXTrace before destroying the DeepEP buffer.
+if diagnose is not None:
+    diagnose.stop()
+```
+
+The Dispatch bundle contains the non-cached/cached Notify counters and the
+Dispatch Completion counters. The Combine bundle contains the cached Notify
+and Combine Completion counters. Applications must pass both bundles without
+unpacking or reordering them. Notify timer scratch remains private to DeepEP.
+
+Normal mode supports two collection schedules:
+
+- synchronous collection takes a stable GPU snapshot and gathers it through
+  the original NCCL EP group when all ranks call
+  `Diagnose.diagnose_normal_sync()` at the same logical step;
+- asynchronous collection snapshots cumulative counters in order on the
+  DeepEP communication stream, copies the stable snapshot to CPU on a private
+  CUDA stream, and gathers it through a matching Gloo group.
+
+Global completion slowdown compares each probe with its recent normal-window
+history. The defaults can be adjusted when the collection cadence or expected
+workload stability differs:
+
+```shell
+# Normal windows required before enabling the historical comparison.
+export DEEPEP_DIAGNOSE_NORMAL_HISTORY_MIN_WINDOWS=3
+# Maximum normal windows retained per probe.
+export DEEPEP_DIAGNOSE_NORMAL_HISTORY_WINDOWS=16
+# Current/history-median ratio that reports a global slowdown.
+export DEEPEP_DIAGNOSE_NORMAL_GLOBAL_SLOWDOWN_RATIO=1.3
+```
+
+Set `DEEPEP_DIAGNOSE_LOG_DETAILS=1` to emit all six probe details, complete
+Notify duration vectors, and the raw `cost_sum_cycles`, `sample_count`, and
+`token_count` matrices. Completion matrices use `[src_rank][dst_rank]`
+orientation.
+
+Structured Normal-window export is optional and disabled by default:
+
+```shell
+export DEEPEP_DIAGNOSE_NORMAL_EXPORT=1
+export DEEPEP_DIAGNOSE_NORMAL_EXPORT_PATH=/tmp/deepxtrace
+export DEEPEP_DIAGNOSE_NORMAL_EXPORT_EVERY=1
+export DEEPEP_DIAGNOSE_NORMAL_EXPORT_KEEP=10
+```
+
+Generate the Notify chart and three Completion heatmaps from one exported
+window:
+
+```shell
+PYTHONPATH=src python3 tools/deepxtrace_heatmap.py \
+    /tmp/deepxtrace/normal_window_<instance>_000001.npz \
+    --all \
+    --output-dir /tmp/deepxtrace/heatmaps
+```
+
+Normal mode uses structured `.npz` artifacts. The legacy text parser is
+retained only for LL matrix logs.

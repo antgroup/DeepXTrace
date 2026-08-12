@@ -31,7 +31,7 @@ if __name__ == '__main__':
 
     setuptools.setup(
         name='deepxtrace',
-        version='0.1.0' + revision,
+        version='0.2.0' + revision,
         package_dir={"": "src"},
         packages=setuptools.find_packages(where="src"),
         include_package_data=True
