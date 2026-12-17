@@ -88,7 +88,9 @@ class Diagnose:
 
     Attributes:
         group: the communication group(i.e., the EP communication group).
-        rank: the global rank number.
+        rank: the rank number WITHIN the group (group rank). Group-rank 0 is
+              the group leader that generates the instance id, receives the
+              gathered stats and logs the diagnose matrices.
         group_size: the number of ranks in the group.
         group_leader_global_rank: the global rank of the group-rank-0 rank,
                                   used as src/dst of torch.distributed collectives.
