@@ -90,6 +90,8 @@ class Diagnose:
         group: the communication group(i.e., the EP communication group).
         rank: the global rank number.
         group_size: the number of ranks in the group.
+        group_leader_global_rank: the global rank of the group-rank-0 rank,
+                                  used as src/dst of torch.distributed collectives.
         interval: diagnose interval.
         enable_ll_diagnose: enable low latency mode diagnose.
         enable_normal_diagnose: enable normal mode diagnose.
@@ -169,6 +171,13 @@ class Diagnose:
         self.group = group
         self.rank = group.rank()
         self.group_size = group.size()
+        # The global rank of the group-rank-0 rank. `src`/`dst` of
+        # torch.distributed collectives are global ranks, while all the
+        # diagnose logic (self.rank, stats matrix, leader checks) uses group
+        # ranks. Translate the group-rank-0 leader once here, so that every
+        # sub-group gathers to its own leader instead of the process at
+        # global rank 0.
+        self.group_leader_global_rank = dist.get_global_rank(group, 0)
         self.enable_ll_diagnose = enable_ll_diagnose and enable_diagnose
         self.enable_normal_diagnose = enable_normal_diagnose and enable_diagnose
         self.enable_async = enable_async
@@ -206,17 +215,31 @@ class Diagnose:
                     device='cuda')
             else:
                 ubytes = torch.empty(16, dtype=torch.uint8, device='cuda')
-            # Initialize the instance id
-            dist.broadcast(ubytes, src=0, group=group)
+            # Initialize the instance id by broadcasting the leader's uuid.
+            # `src` is a global rank, so it must be the global rank of the
+            # group-rank-0 leader.
+            dist.broadcast(
+                ubytes,
+                src=self.group_leader_global_rank,
+                group=group)
             self.instance_id = uuid.UUID(bytes=ubytes.cpu().numpy().tobytes())
             # Initialize the stats tensor
             stats_list = [
                 self.ll_dispatch_wait_recv_cost_stats,
                 self.ll_combine_wait_recv_cost_stats]
             # Using gloo to avoid affecting GPU communication when enable_async
-            # mode
-            self.cpu_group = dist.new_group(ranks=list(
-                range(self.group_size)), backend='gloo')
+            # mode. The members and their order must match the EP group, i.e.
+            # the group ranks of cpu_group align with the EP group ones.
+            # `use_local_synchronization=True` is required: with the default
+            # mode the group name is derived from the per-rank call sequence,
+            # so multiple EP groups creating their own gloo groups at the same
+            # call position would collide in the rendezvous store. With local
+            # synchronization the name is hashed from the rank list and only
+            # the group members enter this call.
+            self.cpu_group = dist.new_group(
+                ranks=dist.get_process_group_ranks(group),
+                backend='gloo',
+                use_local_synchronization=True)
             stack_tensor = torch.stack(stats_list, dim=0)
             target_device = "cpu" if enable_async else stack_tensor.device
             self.gather_tensor = [
@@ -435,11 +458,13 @@ class Diagnose:
             group = self.cpu_group
             stats_tensor = torch.stack(
                 stats_list, dim=0).cpu()   # (N, num_ranks)
+        # `dst` is a global rank, so it must be the global rank of the
+        # group-rank-0 leader.
         dist.gather(
             stats_tensor,
             gather_list=self.gather_tensor,
             group=group,
-            dst=0)
+            dst=self.group_leader_global_rank)
         # The numpy is not permitted when stream is capturing
         if self.rank == 0 and (not torch.cuda.is_current_stream_capturing()):
             if self.gather_tensor[0].is_cuda:
