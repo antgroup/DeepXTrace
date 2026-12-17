@@ -42,5 +42,9 @@ jobs:
       env:
         PYTHONPATH: src
       run: |
-        pytest tests
+        # test_diagnose_dist.py needs >=4 CUDA GPUs (multi-EP-group NCCL/
+        # gloo collectives); GitHub-hosted runners have no GPU. Run it on a
+        # GPU cluster instead, e.g.
+        #   torchrun --nproc_per_node 4 tests/test_diagnose_dist.py
+        pytest tests --ignore=tests/test_diagnose_dist.py
 
