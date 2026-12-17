@@ -31,7 +31,9 @@ jobs:
     - name: Set up Python
       uses: actions/setup-python@v4
       with:
-        python-version: '3.8'
+        # 3.8 is EOL and no longer provided by actions/setup-python on
+        # hosted runners (the job used to fail at this very step).
+        python-version: '3.10'
 
     - name: Install dependencies
       run: |
@@ -42,5 +44,9 @@ jobs:
       env:
         PYTHONPATH: src
       run: |
-        pytest tests
+        # test_diagnose_dist.py needs >=4 CUDA GPUs (multi-EP-group NCCL/
+        # gloo collectives); GitHub-hosted runners have no GPU. Run it on a
+        # GPU cluster instead, e.g.
+        #   torchrun --nproc_per_node 4 tests/test_diagnose_dist.py
+        pytest tests --ignore=tests/test_diagnose_dist.py
 
