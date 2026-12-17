@@ -116,7 +116,8 @@ def _worker(rank: int, init_file: str, out_file: str) -> None:
         enable_ll_diagnose=True,
         enable_normal_diagnose=False,
         enable_async=False)
-    d_sync.ll_dispatch_wait_recv_cost_stats.fill_(rank + 1)        # global rank
+    # Same rank-identifiable values as the async instance above.
+    d_sync.ll_dispatch_wait_recv_cost_stats.fill_(rank + 1)
     d_sync.ll_combine_wait_recv_cost_stats.fill_((rank + 1) * 10)
     res_sync = d_sync.diagnose_ll_sync(diagnose_step=1)
     record["sync_gather_on_leader"] = (
