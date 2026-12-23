@@ -105,6 +105,23 @@ class TestDiagnose(unittest.TestCase):
                 325, 211, 222, 965, 180]
         ])
 
+    def test_point_order_and_optional_suppression(self):
+        mat = np.array([[0, 0, 9], [8, 0, 0], [0, 4, 0]])
+        params = dict(thres_row=1.2, thres_col=1.2, thres_point=2)
+        points = ds.Diagnose.diagnose_matrix(
+            mat, suppress_points_in_strong_rowscols=False,
+            **params)["abnormal_points"]
+        self.assertEqual([p[:3] for p in points], [[0, 2, 9], [1, 0, 8]])
+        self.assertIs(type(points[0][0]), int)
+        self.assertIs(type(points[0][1]), int)
+        filtered = ds.Diagnose.diagnose_matrix(mat, **params)
+        self.assertEqual(filtered["abnormal_points"], points[1:])
+
+    def test_excluding_zeros_with_no_waits(self):
+        result = ds.Diagnose.diagnose_matrix(
+            np.zeros((4, 4)), excluding_zeros=1)
+        self.assertEqual(result["abnormal_points"], [])
+
     def test_diagnose_row(self):
         res = ds.Diagnose.diagnose_matrix(self.abnormal_row)
         self.assertEqual(
