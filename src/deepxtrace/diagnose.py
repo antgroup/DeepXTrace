@@ -383,22 +383,16 @@ class Diagnose:
             else:
                 z_all = mat
 
-        # Get all positions with z-score > threshold
-        abnormal_points = [
-            [i, j, mat[i, j], z_all[i, j]]
-            for i in range(mat.shape[0])
-            for j in range(mat.shape[1])
-            if z_all[i, j] > thres_point
-        ]
-        # Optionally remove points that are in already detected abnormal rows
-        # or columns
+        # Filter before building Python records. np.nonzero returns row-major
+        # coordinates even for the strided Dispatch and Combine matrix views.
+        mask = z_all > thres_point
         if suppress_points_in_strong_rowscols:
-            strong_rows = [row[0] for row in abnormal_rows]
-            strong_cols = [col[0] for col in abnormal_cols]
-            abnormal_points = [
-                [i, j, v, z] for [i, j, v, z] in abnormal_points
-                if i not in strong_rows and j not in strong_cols
-            ]
+            mask[z_row > thres_row, :] = False
+            mask[:, z_col > thres_col] = False
+        abnormal_points = [
+            [int(i), int(j), mat[i, j], z_all[i, j]]
+            for i, j in zip(*np.nonzero(mask))
+        ]
 
         # 4. Return for automatic processing
         return {
