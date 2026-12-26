@@ -1,15 +1,13 @@
 import re
 import numpy as np
-import matplotlib.pyplot as plt
-import seaborn as sns
 import argparse
-from matplotlib.colors import LinearSegmentedColormap
-from matplotlib.ticker import ScalarFormatter
 from datetime import datetime
 
 
 def create_optimized_ryg_cmap():
     """Create an optimized Red-Yellow-Green colormap (6-color scale)"""
+    from matplotlib.colors import LinearSegmentedColormap
+
     colors = [
         (0.00, "#4CAF50"),   # Green
         (0.15, "#81C784"),   # Light Green
@@ -23,10 +21,31 @@ def create_optimized_ryg_cmap():
     return LinearSegmentedColormap.from_list("optimized_ryg", colors)
 
 
-def parse_matrix_data(log_data):
-    """Parse matrix data from log string containing bracketed number sequences"""
-    number_sequences = re.findall(r'\[([\d\s]+)\]', log_data)
-    return np.array([list(map(int, seq.split())) for seq in number_sequences])
+def parse_matrix_data(log_data, matrix_index=None):
+    """Read a single matrix. Each rank=0 starts a new diagnostic snapshot."""
+    matrices = []
+    for match in re.finditer(r'\brank=(\d+)\s*\[([\d\s]+)\]', log_data):
+        rank = int(match.group(1))
+        if rank == 0:
+            matrices.append([])
+        if not matrices or rank != len(matrices[-1]):
+            raise ValueError(f"Missing or out-of-order row before rank={rank}")
+        matrices[-1].append(match.group(2))
+
+    if not matrices:
+        # A manually extracted matrix may contain only bracketed rows.
+        matrices = [re.findall(r'\[([\d\s]+)\]', log_data)]
+
+    if matrix_index is None:
+        if len(matrices) > 1:
+            raise ValueError(
+                f"Found {len(matrices)} matrices. Select one with --matrix-index (zero-based).")
+        matrix_index = 0
+    if not 0 <= matrix_index < len(matrices):
+        raise ValueError(f"Matrix index {matrix_index} is out of range")
+
+    return np.array([list(map(int, row.split()))
+                     for row in matrices[matrix_index]])
 
 
 def read_log_file(file_path):
@@ -60,6 +79,10 @@ def plot_deepxtrace_heatmap(
         output_format: Output file format (default: 'png')
         cell_ratio: Cell size scaling factor (default: 1.5)
     """
+    import matplotlib.pyplot as plt
+    import seaborn as sns
+    from matplotlib.ticker import ScalarFormatter
+
     # Calculate adjusted figure size based on matrix dimensions
     rows, cols = matrix.shape
     adjusted_figsize = (figsize[0] * cell_ratio * (cols / 10),
@@ -159,11 +182,17 @@ def main():
     parser.add_argument('--cell_ratio', type=float, default=1.5,
                         help='Cell size scaling factor')
 
+    parser.add_argument('--matrix-index', type=int,
+                        help='Zero-based index of the matrix to plot')
+
     args = parser.parse_args()
 
     # Read and process data
     log_content = read_log_file(args.input_file)
-    data_matrix = parse_matrix_data(log_content)
+    try:
+        data_matrix = parse_matrix_data(log_content, args.matrix_index)
+    except ValueError as exc:
+        parser.error(str(exc))
     if data_matrix.size == 0:
         raise SystemExit(
             f"Error: No matrix data found in '{args.input_file}'.")

@@ -28,6 +28,15 @@ pip install numpy matplotlib seaborn
 python deepxtrace_heatmap.py diagnose_dispatch.log
 ```
 
+A diagnostic run can log both Dispatch and Combine matrices. Each new
+`rank=0` starts a matrix. For logs containing more than one, select the
+zero-based index in file order. For example, if a Dispatch matrix is
+followed by a Combine matrix, use the following command for Combine.
+
+```bash
+python deepxtrace_heatmap.py diagnose.log --matrix-index 1 --title "Combine"
+```
+
 ### Advanced Options
 ```bash
 python deepxtrace_heatmap.py diagnose_dispatch.log \
@@ -42,6 +51,7 @@ python deepxtrace_heatmap.py diagnose_dispatch.log \
 | Option | Description | Default |
 |--------|-------------|---------|
 | `input_file` | Path to log file containing matrix data | (required) |
+| `--matrix-index` | Zero-based matrix index in file order | Required for multiple matrices |
 | `--title` | Chart title | "DeepXTrace Heatmap" |
 | `--figsize` | Base figure dimensions (width height) | 15 5 |
 | `--dpi` | Output resolution | 100 |
