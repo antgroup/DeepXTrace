@@ -18,10 +18,8 @@
 
 
 import threading
-import time
 import uuid
 import os
-import sched
 import torch
 # better to add following code after import torch
 try:
@@ -418,9 +416,9 @@ class Diagnose:
         self.normal_combine_wait_recv_cost_stats.zero_()
 
     def _diagnose_internal(self):
-        scheduler = sched.scheduler(time.time, time.sleep)
-
-        def run_diagnose():
+        # Allow shutdown during both engine warmup and the delay between gathers.
+        delay = self.warm_time
+        while not self.stop_diagnose.wait(delay):
             try:
                 if self.enable_ll_diagnose:
                     self._gather_diagnose_stats_internal(
@@ -437,16 +435,9 @@ class Diagnose:
             except Exception as e:
                 self.logger.info(
                     f"[Diagnose] InstanceID: {self.instance_id} EPSize: {self.group_size} Rank: {self.rank} dist error: {e}, diagnose thread exit.")
-                logging.shutdown()
                 return
 
-            if not self.stop_diagnose.is_set():
-                scheduler.enter(self.interval, 0, run_diagnose)
-
-        # Wait for the main program to warm up, such as inference engine JIT or
-        # graph pattern compilation time.
-        scheduler.enter(self.warm_time, 0, run_diagnose)
-        scheduler.run()
+            delay = self.interval
 
     def _gather_diagnose_stats_internal(
             self, stats_list) -> List[Dict[str, Any]]:
