@@ -17,10 +17,48 @@
 # under the License.
 
 
+import threading
 import unittest
+from unittest.mock import Mock, patch
+
 import numpy as np
 
 from deepxtrace import diagnose as ds
+
+
+class AsyncDiagnoseTest(unittest.TestCase):
+    def setUp(self):
+        worker = self.worker = ds.Diagnose.__new__(ds.Diagnose)
+        worker.enable_async = worker.enable_ll_diagnose = True
+        worker.enable_normal_diagnose = False
+        worker.stop_diagnose = threading.Event()
+        worker.warm_time = worker.interval = 0
+        worker.rank = worker.instance_id = 0
+        worker.group_size = 1
+        worker.logger = Mock()
+        worker.ll_dispatch_wait_recv_cost_stats = Mock()
+        worker.ll_combine_wait_recv_cost_stats = Mock()
+        worker._gather_diagnose_stats_internal = Mock()
+
+    def test_stop_before_warmup_skips_gather(self):
+        self.worker.stop_async_diagnose()
+        self.worker._diagnose_internal()
+        self.worker._gather_diagnose_stats_internal.assert_not_called()
+
+    def test_stop_during_gather_prevents_another_cycle(self):
+        gather = self.worker._gather_diagnose_stats_internal
+        gather.side_effect = lambda stats: self.worker.stop_async_diagnose()
+        self.worker._diagnose_internal()
+        gather.assert_called_once()
+        self.worker.ll_dispatch_wait_recv_cost_stats.zero_.assert_called_once()
+
+    @patch.object(ds.logging, "shutdown")
+    def test_worker_failure_does_not_shut_down_application_logging(self, shutdown):
+        self.worker._gather_diagnose_stats_internal.side_effect = RuntimeError(
+            "test failure")
+        self.worker._diagnose_internal()
+        self.worker.logger.info.assert_called_once()
+        shutdown.assert_not_called()
 
 
 class TestDiagnose(unittest.TestCase):
